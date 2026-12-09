@@ -9,12 +9,6 @@ protocol EPUBContainer {
     func contains(_ name: String) -> Bool
 }
 
-extension EPUBContainer {
-    func read(_ name: String) -> Data? {
-        read(name, limit: ZipArchive.maxEntrySize)
-    }
-}
-
 /// Directory-format EPUB (e.g. Apple Books stores them unzipped).
 final class DirectoryContainer: EPUBContainer {
     private let rootFD: Int32
@@ -35,13 +29,14 @@ final class DirectoryContainer: EPUBContainer {
         guard limit >= 0, let fd = openFile(name) else { return nil }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_size <= limit else { return nil }
+        guard fstat(fd, &info) == 0, info.st_size >= 0, info.st_size <= limit else { return nil }
+        let size = Int(info.st_size)
 
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         // The extra byte detects growth after fstat while keeping the read bounded.
         do {
-            let data = try file.read(upToCount: limit + 1) ?? Data()
-            return data.count <= limit ? data : nil
+            let data = try file.read(upToCount: size + 1) ?? Data()
+            return data.count == size ? data : nil
         } catch {
             return nil
         }

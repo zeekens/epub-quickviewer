@@ -273,7 +273,7 @@ enum PreviewBuilder {
         .toc a:hover { text-decoration: underline; }
         .chapter { margin-bottom: 2.5em; }
         .chapter + .chapter { border-top: 1px solid rgba(128,128,128,.25); padding-top: 2.5em; }
-        .chapter img, .chapter svg { max-width: 100%; height: auto; }
+        .chapter img { max-width: 100%; height: auto; }
         .chapter h1, .chapter h2, .chapter h3 { line-height: 1.25; }
         .chapter p { margin: 0 0 0; text-indent: 1.4em; }
         .chapter p:first-of-type, .chapter h1 + p, .chapter h2 + p, .chapter h3 + p { text-indent: 0; }

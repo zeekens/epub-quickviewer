@@ -40,7 +40,7 @@ Book content is treated as untrusted input.
 - The preview rebuilds chapter markup from a list of supported text elements
   and attributes. A content security policy limits image loads to inlined
   PNG, JPEG, GIF, and WebP data. The standalone app also disables JavaScript.
-- Explicit web, mail, and chapter links are supported. Images must come from
+- Explicit web, mail, and in-page links are supported. Images must come from
   the book or be embedded as supported raster data.
 - Archive reads enforce file, entry, and chapter-processing limits before
   allocation. The preview has separate text and image output budgets.

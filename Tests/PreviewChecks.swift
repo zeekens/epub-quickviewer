@@ -10,6 +10,11 @@ struct PreviewChecks {
         precondition(archive.read("mimetype", limit: mime.count) == mime)
         precondition(archive.read("mimetype", limit: mime.count - 1) == nil)
 
+        let zipBook = try EPUBBook(url: zipURL)
+        let zipHTML = PreviewBuilder.render(zipBook).html
+        precondition(zipHTML.contains("<h1>A Beginning</h1>"))
+        precondition(zipHTML.contains("src=\"data:image/png;base64,"))
+
         let directory = DirectoryContainer(root: directoryURL)!
         precondition(directory.read("mimetype", limit: mime.count) == mime)
         precondition(directory.read("mimetype", limit: mime.count - 1) == nil)
