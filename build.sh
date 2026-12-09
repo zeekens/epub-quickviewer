@@ -9,7 +9,8 @@ BUILD=build
 APP="$BUILD/EPUB Quickviewer.app"
 APPEX="$APP/Contents/PlugIns/EPUBPreview.appex"
 CORE=(Sources/Core/ZipArchive.swift Sources/Core/EPUBBook.swift Sources/Core/PreviewBuilder.swift)
-SWIFTC=(swiftc -O -target "$TARGET")
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+SWIFTC=(swiftc -O -target "$TARGET" -I Sources/CPreviewSupport -Xcc "-I$SDK/usr/include/libxml2")
 
 rm -rf "$BUILD"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APPEX/Contents/MacOS"

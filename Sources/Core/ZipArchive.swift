@@ -1,37 +1,78 @@
 import Foundation
 import Compression
+import Darwin
+import CPreviewSupport
 
 /// Read access to an EPUB's files, whether zipped or exploded on disk.
 protocol EPUBContainer {
-    func read(_ name: String) -> Data?
+    func read(_ name: String, limit: Int) -> Data?
     func contains(_ name: String) -> Bool
 }
 
 /// Directory-format EPUB (e.g. Apple Books stores them unzipped).
-struct DirectoryContainer: EPUBContainer {
-    let root: URL
+final class DirectoryContainer: EPUBContainer {
+    private let rootFD: Int32
 
-    func read(_ name: String) -> Data? {
-        guard let url = resolvedURL(name) else { return nil }
-        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-           size > ZipArchive.maxEntrySize {
+    init?(root: URL) {
+        let fd = root.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        }
+        guard fd >= 0 else { return nil }
+        rootFD = fd
+    }
+
+    deinit { close(rootFD) }
+
+    func read(_ name: String, limit: Int) -> Data? {
+        let limit = min(limit, ZipArchive.maxEntrySize)
+        guard limit >= 0, let fd = openFile(name) else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_size >= 0, info.st_size <= limit else { return nil }
+        let size = Int(info.st_size)
+
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        // The extra byte detects growth after fstat while keeping the read bounded.
+        do {
+            let data = try file.read(upToCount: size + 1) ?? Data()
+            return data.count == size ? data : nil
+        } catch {
             return nil
         }
-        return try? Data(contentsOf: url, options: .mappedIfSafe)
     }
 
     func contains(_ name: String) -> Bool {
-        guard let url = resolvedURL(name) else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
+        guard let fd = openFile(name) else { return false }
+        close(fd)
+        return true
     }
 
-    /// Refuse paths that escape the book directory (e.g. "../../…" from a
-    /// crafted container.xml).
-    private func resolvedURL(_ name: String) -> URL? {
-        let url = root.appendingPathComponent(name).standardizedFileURL
-        let rootPath = root.standardizedFileURL.path
-        guard url.path == rootPath || url.path.hasPrefix(rootPath + "/") else { return nil }
-        return url
+    private func openFile(_ name: String) -> Int32? {
+        let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) }),
+              !name.contains("\\") else { return nil }
+
+        var directory = rootFD
+        defer { if directory != rootFD { close(directory) } }
+        for part in parts.dropLast() {
+            let next = epub_open_at(directory, String(part), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard next >= 0 else { return nil }
+            if directory != rootFD { close(directory) }
+            directory = next
+        }
+
+        // O_NONBLOCK keeps a special file from blocking open before fstat rejects it.
+        guard let filename = parts.last else { return nil }
+        let fd = epub_open_at(directory, String(filename), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            close(fd)
+            return nil
+        }
+        return fd
     }
 }
 
@@ -47,10 +88,14 @@ final class ZipArchive: EPUBContainer {
     }
 
     private let data: Data
+    private var centralDirectoryOffset = 0
     private(set) var entries: [String: Entry] = [:]
 
     init?(url: URL) {
-        guard let mapped = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              info.isRegularFile == true, let size = info.fileSize, size <= Self.maxArchiveSize,
+              let mapped = try? Data(contentsOf: url, options: .alwaysMapped),
+              mapped.count <= Self.maxArchiveSize else { return nil }
         data = mapped
         guard parseCentralDirectory() else { return nil }
     }
@@ -62,27 +107,30 @@ final class ZipArchive: EPUBContainer {
     /// Ceiling on a single entry's decompressed size — stops zip bombs from
     /// exhausting memory (no legitimate EPUB resource approaches this).
     static let maxEntrySize = 128 << 20  // 128 MiB
+    private static let maxArchiveSize = 512 << 20
 
     /// Extract an entry's decompressed contents.
-    func read(_ name: String) -> Data? {
-        guard let entry = entries[name],
-              entry.uncompressedSize <= Self.maxEntrySize else { return nil }
+    func read(_ name: String, limit: Int) -> Data? {
+        guard let entry = entries[name], entry.compressedSize <= Self.maxEntrySize,
+              entry.uncompressedSize <= min(limit, Self.maxEntrySize) else { return nil }
 
-        // Local file header: 30 fixed bytes; name/extra lengths may differ
-        // from the central directory copy, so re-read them here.
         let lho = entry.localHeaderOffset
-        guard lho + 30 <= data.count, le32(at: lho) == 0x04034b50 else { return nil }
+        guard lho + 30 <= centralDirectoryOffset, le32(at: lho) == 0x04034b50,
+              le16(at: lho + 8) == entry.method, le16(at: lho + 6) & 1 == 0 else {
+            return nil
+        }
         let nameLen = Int(le16(at: lho + 26))
         let extraLen = Int(le16(at: lho + 28))
         let payloadStart = lho + 30 + nameLen + extraLen
-        guard payloadStart + entry.compressedSize <= data.count else { return nil }
-        let payload = data.subdata(in: payloadStart ..< payloadStart + entry.compressedSize)
+        let payloadEnd = payloadStart + entry.compressedSize
+        guard payloadEnd <= centralDirectoryOffset else { return nil }
 
         switch entry.method {
-        case 0: // stored
-            return payload
-        case 8: // deflate (raw — Compression's COMPRESSION_ZLIB is headerless deflate)
-            return inflate(payload, expectedSize: entry.uncompressedSize)
+        case 0:
+            guard entry.compressedSize == entry.uncompressedSize else { return nil }
+            return data.subdata(in: payloadStart..<payloadEnd)
+        case 8:
+            return inflate(payload: payloadStart..<payloadEnd, expectedSize: entry.uncompressedSize)
         default:
             return nil
         }
@@ -99,18 +147,26 @@ final class ZipArchive: EPUBContainer {
         var eocd = -1
         var pos = data.count - minEOCD
         while pos >= scanStart {
-            if le32(at: pos) == 0x06054b50 { eocd = pos; break }
+            if le32(at: pos) == 0x06054b50,
+               pos + minEOCD + Int(le16(at: pos + 20)) == data.count {
+                eocd = pos
+                break
+            }
             pos -= 1
         }
         guard eocd >= 0 else { return false }
 
         let entryCount = Int(le16(at: eocd + 10))
         let cdOffset = Int(le32(at: eocd + 16))
-        guard cdOffset != 0xFFFFFFFF else { return false } // zip64 unsupported
+        let cdSize = Int(le32(at: eocd + 12))
+        let cdEnd = cdOffset + cdSize
+        guard cdEnd <= eocd, le16(at: eocd + 4) == 0, le16(at: eocd + 6) == 0,
+              Int(le16(at: eocd + 8)) == entryCount else { return false }
+        centralDirectoryOffset = cdOffset
 
         var cursor = cdOffset
         for _ in 0 ..< entryCount {
-            guard cursor + 46 <= data.count, le32(at: cursor) == 0x02014b50 else { return false }
+            guard cursor + 46 <= cdEnd, le32(at: cursor) == 0x02014b50 else { return false }
             let method = le16(at: cursor + 10)
             let compressed = Int(le32(at: cursor + 20))
             let uncompressed = Int(le32(at: cursor + 24))
@@ -118,7 +174,8 @@ final class ZipArchive: EPUBContainer {
             let extraLen = Int(le16(at: cursor + 30))
             let commentLen = Int(le16(at: cursor + 32))
             let lho = Int(le32(at: cursor + 42))
-            guard cursor + 46 + nameLen <= data.count else { return false }
+            let next = cursor + 46 + nameLen + extraLen + commentLen
+            guard next <= cdEnd else { return false }
             let nameData = data.subdata(in: cursor + 46 ..< cursor + 46 + nameLen)
             if compressed != 0xFFFFFFFF, uncompressed != 0xFFFFFFFF, lho != 0xFFFFFFFF,
                let name = String(data: nameData, encoding: .utf8) ?? String(data: nameData, encoding: .isoLatin1) {
@@ -127,7 +184,7 @@ final class ZipArchive: EPUBContainer {
                                       uncompressedSize: uncompressed,
                                       localHeaderOffset: lho)
             }
-            cursor += 46 + nameLen + extraLen + commentLen
+            cursor = next
         }
         return !entries.isEmpty
     }
@@ -149,19 +206,22 @@ final class ZipArchive: EPUBContainer {
         return value
     }
 
-    private func inflate(_ input: Data, expectedSize: Int) -> Data? {
+    private func inflate(payload: Range<Int>, expectedSize: Int) -> Data? {
         guard expectedSize > 0 else { return Data() }
-        var output = Data(count: expectedSize)
+        // Extra capacity distinguishes exact output from a truncated decode.
+        let capacity = expectedSize + 1
+        var output = Data(count: capacity)
         let written = output.withUnsafeMutableBytes { outPtr -> Int in
-            input.withUnsafeBytes { inPtr -> Int in
+            data.withUnsafeBytes { inPtr -> Int in
                 guard let outBase = outPtr.bindMemory(to: UInt8.self).baseAddress,
                       let inBase = inPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(outBase, expectedSize,
-                                                 inBase, input.count,
+                return compression_decode_buffer(outBase, capacity,
+                                                 inBase.advanced(by: payload.lowerBound), payload.count,
                                                  nil, COMPRESSION_ZLIB)
             }
         }
         guard written == expectedSize else { return nil }
+        output.removeLast()
         return output
     }
 }

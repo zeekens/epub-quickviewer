@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.tabbingMode = .disallowed
 
         let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.navigationDelegate = self
         webView.autoresizingMask = [.width, .height]

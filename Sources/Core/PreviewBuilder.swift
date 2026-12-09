@@ -1,4 +1,5 @@
 import Foundation
+import CPreviewSupport
 
 /// Builds a single self-contained HTML page for an EPUB: metadata header,
 /// cover, and the full spine content with images inlined as data URIs.
@@ -57,9 +58,8 @@ enum PreviewBuilder {
 
         // Chapters ---------------------------------------------------------
         for (index, chapter) in chapters.enumerated() {
-            let content = rewriteResources(in: sanitize(chapter.bodyHTML),
-                                           chapterPath: chapter.zipPath,
-                                           book: book, imageBudget: &imageBudget)
+            let content = renderChapter(chapter.bodyHTML, path: chapter.zipPath,
+                                        book: book, imageBudget: &imageBudget)
             body += "<section class=\"chapter\" id=\"ch\(index)\">\(content)</section>"
         }
 
@@ -81,109 +81,134 @@ enum PreviewBuilder {
         return shell(title: fileName, body: body)
     }
 
-    // MARK: - Sanitization
+    // MARK: - Chapter HTML
 
-    private static let dangerousTagsRegex = try! NSRegularExpression(
-        pattern: "</?(?:iframe|object|embed|form|input|button|link|meta|base|applet|frame|frameset)\\b[^>]*>",
-        options: .caseInsensitive)
-    private static let eventAttributeRegex = try! NSRegularExpression(
-        pattern: "\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)",
-        options: .caseInsensitive)
+    private static let textElements: Set<String> = [
+        "a", "abbr", "article", "aside", "b", "bdi", "bdo", "blockquote", "br",
+        "caption", "cite", "code", "dd", "del", "details", "dfn", "div", "dl", "dt",
+        "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i",
+        "kbd", "li", "main", "mark", "ol", "p", "pre", "q", "rp", "rt", "ruby", "s",
+        "samp", "section", "small", "span", "strong", "sub", "summary", "sup", "table",
+        "tbody", "td", "th", "thead", "tfoot", "tr", "u", "ul", "var", "wbr",
+    ]
+    private static let voidElements: Set<String> = ["br", "hr", "wbr"]
+    private static let omittedSubtrees: Set<String> = [
+        "head", "script", "style", "template", "iframe", "object", "embed",
+        "audio", "video", "math",
+    ]
+    private static let imageTypes: Set<String> = ["image/gif", "image/jpeg", "image/png", "image/webp"]
 
-    /// Book content is untrusted. <script>/<style> blocks are already removed
-    /// during body extraction; this pass drops embedding/form/meta tags and
-    /// inline event handlers. URL schemes are constrained separately in
-    /// rewriteResources.
-    static func sanitize(_ html: String) -> String {
-        var result = html
-        for regex in [dangerousTagsRegex, eventAttributeRegex] {
-            let range = NSRange(location: 0, length: (result as NSString).length)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+    private static func renderChapter(_ html: String, path: String, book: EPUBBook,
+                                      imageBudget: inout Int) -> String {
+        guard !html.isEmpty else { return "" }
+        let options = HTML_PARSE_NONET.rawValue | HTML_PARSE_NOERROR.rawValue
+            | HTML_PARSE_NOWARNING.rawValue
+        let document = html.utf8CString.withUnsafeBufferPointer { input in
+            htmlReadMemory(input.baseAddress, Int32(input.count - 1), nil, "UTF-8", Int32(options))
         }
-        return result
+        guard let document else { return escape(html) }
+        defer { xmlFreeDoc(document) }
+
+        let directory = path.lastIndex(of: "/").map { String(path[...$0]) } ?? ""
+        var output = ""
+        var nodesRemaining = 100_000
+        appendNodes(xmlDocGetRootElement(document), to: &output, depth: 0,
+                    nodesRemaining: &nodesRemaining) { source in
+            chapterImage(source, directory: directory, book: book, budget: &imageBudget)
+        }
+        return output
     }
 
-    // MARK: - Resource inlining
+    private static func appendNodes(_ first: xmlNodePtr?, to output: inout String, depth: Int,
+                                    nodesRemaining: inout Int, image: (String) -> String?) {
+        guard depth < 128 else { return }
+        var next = first
+        while let node = next, nodesRemaining > 0 {
+            nodesRemaining -= 1
+            next = node.pointee.next
 
-    /// Rewrite img src / svg image href attributes to data URIs and defuse
-    /// internal links (chapter files are merged, so hrefs would dangle).
-    private static func rewriteResources(in html: String, chapterPath: String,
-                                         book: EPUBBook, imageBudget: inout Int) -> String {
-        let chapterDir: String
-        if let slash = chapterPath.lastIndex(of: "/") {
-            chapterDir = String(chapterPath[..<slash]) + "/"
-        } else {
-            chapterDir = ""
-        }
+            switch node.pointee.type {
+            case XML_TEXT_NODE, XML_CDATA_SECTION_NODE:
+                if let content = node.pointee.content { output += escape(String(cString: content)) }
+            case XML_ELEMENT_NODE:
+                guard let name = node.pointee.name else { continue }
+                let tag = String(cString: name)
+                guard !omittedSubtrees.contains(tag) else { continue }
 
-        let pattern = "(src|xlink:href|href)\\s*=\\s*([\"'])([^\"']*)\\2"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
-            return html
-        }
-
-        let ns = html as NSString
-        var result = ""
-        var last = 0
-        for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
-            result += ns.substring(with: NSRange(location: last, length: match.range.location - last))
-            last = match.range.location + match.range.length
-
-            let attr = ns.substring(with: match.range(at: 1)).lowercased()
-            let quote = ns.substring(with: match.range(at: 2))
-            let value = ns.substring(with: match.range(at: 3))
-            let full = ns.substring(with: match.range)
-
-            let lower = value.lowercased()
-
-            if attr == "href" {
-                // Allowlist: web/mail links and same-page anchors. Everything
-                // else (javascript:, data:, file:, cross-file paths) → "#".
-                if lower.hasPrefix("http://") || lower.hasPrefix("https://")
-                    || lower.hasPrefix("mailto:") || value.hasPrefix("#") {
-                    result += full
-                } else {
-                    result += "href=\(quote)#\(quote)"
+                if tag == "img" || tag == "image" || tag == "svg:image" {
+                    let source = attribute("src", of: node) ?? attribute("href", of: node)
+                        ?? attribute("xlink:href", of: node)
+                    let alt = attribute("alt", of: node) ?? ""
+                    if let source, let uri = image(source) {
+                        output += "<img src=\"\(uri)\" alt=\"\(escape(alt))\">"
+                    } else {
+                        output += escape(alt)
+                    }
+                    continue
                 }
-                continue
-            }
 
-            // src / xlink:href → inline as an image. Remote URLs are dropped
-            // (no network fetches from a preview); data: URIs pass only if
-            // they are images.
-            if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-                result += "\(ns.substring(with: match.range(at: 1)))=\(quote)\(quote)"
-                continue
-            }
-            if lower.hasPrefix("data:") {
-                if lower.hasPrefix("data:image/") {
-                    result += full
-                } else {
-                    result += "\(ns.substring(with: match.range(at: 1)))=\(quote)\(quote)"
+                let allowed = textElements.contains(tag)
+                if allowed {
+                    output += "<\(tag)"
+                    if let id = attribute("id", of: node) {
+                        output += " id=\"\(escape(id))\""
+                    }
+                    if tag == "a", let href = attribute("href", of: node), allowedLink(href) {
+                        output += " href=\"\(escape(href))\""
+                    }
+                    output += ">"
                 }
+                if voidElements.contains(tag) { continue }
+                appendNodes(node.pointee.children, to: &output, depth: depth + 1,
+                            nodesRemaining: &nodesRemaining, image: image)
+                if allowed { output += "</\(tag)>" }
+            default:
                 continue
-            }
-            if lower.contains(":") && !value.contains("/") {
-                // Any other scheme (javascript:, vbscript:, …)
-                result += "\(ns.substring(with: match.range(at: 1)))=\(quote)\(quote)"
-                continue
-            }
-            let resolved = book.resolve(href: value, relativeTo: chapterDir)
-            if let uri = dataURI(forPath: resolved, in: book, budget: &imageBudget) {
-                result += "\(ns.substring(with: match.range(at: 1)))=\(quote)\(uri)\(quote)"
-            } else {
-                result += "\(ns.substring(with: match.range(at: 1)))=\(quote)\(quote)"
             }
         }
-        result += ns.substring(from: last)
-        return result
+    }
+
+    private static func attribute(_ name: String, of node: xmlNodePtr) -> String? {
+        guard let value = epub_html_attribute(node, name) else { return nil }
+        defer { epub_free_xml_string(value) }
+        return String(cString: value)
+    }
+
+    private static func allowedLink(_ href: String) -> Bool {
+        guard !href.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+        if href.hasPrefix("#") { return true }
+        guard let url = URLComponents(string: href) else { return false }
+        switch url.scheme?.lowercased() {
+        case "http", "https": return url.host?.isEmpty == false
+        case "mailto": return !url.path.isEmpty
+        default: return false
+        }
+    }
+
+    private static func chapterImage(_ source: String, directory: String, book: EPUBBook,
+                                     budget: inout Int) -> String? {
+        let limit = min(budget, imageBudgetSingle)
+        guard limit > 0 else { return nil }
+        if source.hasPrefix("data:"),
+           let comma = source.firstIndex(of: ","),
+           source[..<comma].hasSuffix(";base64") {
+            let mime = String(source[source.index(source.startIndex, offsetBy: 5)..<comma].dropLast(7))
+            let encoded = source[source.index(after: comma)...]
+            guard imageTypes.contains(mime), encoded.utf8.count <= ((limit + 2) / 3) * 4,
+                  let data = Data(base64Encoded: String(encoded)), data.count <= limit else { return nil }
+            budget -= data.count
+            return "data:\(mime);base64,\(data.base64EncodedString())"
+        }
+        guard let resolved = book.resolve(href: source, relativeTo: directory) else { return nil }
+        return dataURI(forPath: resolved, in: book, budget: &budget)
     }
 
     private static func dataURI(forPath path: String, in book: EPUBBook,
                                 budget: inout Int) -> String? {
-        let mime = book.mediaType(forPath: path)
-        guard mime.hasPrefix("image/") else { return nil }
-        guard budget > 0, let data = book.archive.read(path),
-              data.count <= imageBudgetSingle, data.count <= budget else { return nil }
+        let mime = book.mediaType(forPath: path).lowercased()
+        let limit = min(budget, imageBudgetSingle)
+        guard imageTypes.contains(mime), limit > 0,
+              let data = book.archive.read(path, limit: limit) else { return nil }
         budget -= data.count
         return "data:\(mime);base64,\(data.base64EncodedString())"
     }
@@ -196,6 +221,7 @@ enum PreviewBuilder {
         <html>
         <head>
         <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>\(escape(title))</title>
         <style>
@@ -247,7 +273,7 @@ enum PreviewBuilder {
         .toc a:hover { text-decoration: underline; }
         .chapter { margin-bottom: 2.5em; }
         .chapter + .chapter { border-top: 1px solid rgba(128,128,128,.25); padding-top: 2.5em; }
-        .chapter img, .chapter svg { max-width: 100%; height: auto; }
+        .chapter img { max-width: 100%; height: auto; }
         .chapter h1, .chapter h2, .chapter h3 { line-height: 1.25; }
         .chapter p { margin: 0 0 0; text-indent: 1.4em; }
         .chapter p:first-of-type, .chapter h1 + p, .chapter h2 + p, .chapter h3 + p { text-indent: 0; }

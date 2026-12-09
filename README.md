@@ -35,20 +35,19 @@ preview is truncated by the text budget.
 
 ## Security posture
 
-Book content is treated as untrusted input:
+Book content is treated as untrusted input.
 
-- `<script>`/`<style>` blocks, embedding tags (`iframe`, `object`, `embed`,
-  `form`, …) and inline `on*` event handlers are stripped.
-- URL schemes are allowlisted: only `http(s)`/`mailto`/anchor links survive;
-  `javascript:`, `data:` (non-image) and cross-file links are defused.
-- No network access from previews: remote images are dropped, all book
-  resources are inlined as `data:` URIs.
-- XML parsing has external entity resolution disabled (no XXE).
-- Zip-bomb guards: 128 MiB per-entry decompression cap, 96 MiB total
-  processing cap, plus text (2–8 MB) and image (24 MB) render budgets.
-- Directory EPUBs are confined to the book folder (no `../` traversal).
-- The Quick Look extension and the app both run App Sandboxed with
-  read-only, user-selected file access, hardened runtime enabled.
+- The preview rebuilds chapter markup from a list of supported text elements
+  and attributes. A content security policy limits image loads to inlined
+  PNG, JPEG, GIF, and WebP data. The standalone app also disables JavaScript.
+- Explicit web, mail, and in-page links are supported. Images must come from
+  the book or be embedded as supported raster data.
+- Archive reads enforce file, entry, and chapter-processing limits before
+  allocation. The preview has separate text and image output budgets.
+- Directory EPUBs only read regular files beneath the book directory.
+  Symlinks within the book tree are rejected.
+- The Quick Look extension and app run in the App Sandbox with read-only
+  access to user-selected files and the hardened runtime enabled.
 
 ## Build & install
 
