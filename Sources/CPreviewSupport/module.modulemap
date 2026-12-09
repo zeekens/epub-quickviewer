@@ -1,0 +1,5 @@
+module CPreviewSupport [system] {
+    header "PreviewSupport.h"
+    link "xml2"
+    export *
+}

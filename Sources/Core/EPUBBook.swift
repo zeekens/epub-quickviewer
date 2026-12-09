@@ -39,13 +39,15 @@ final class EPUBBook {
     private(set) var isDRMProtected = false
     private(set) var navTitles: [String: String] = [:]       // zip path → TOC title
 
+    private static let metadataLimit = 4 << 20
     private var opfDirectory = ""
 
     init(url: URL) throws {
         var isDirectory: ObjCBool = false
         FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
         if isDirectory.boolValue {
-            archive = DirectoryContainer(root: url)
+            guard let directory = DirectoryContainer(root: url) else { throw EPUBError.noContainer }
+            archive = directory
         } else if let zip = ZipArchive(url: url) {
             archive = zip
         } else {
@@ -56,14 +58,15 @@ final class EPUBBook {
             isDRMProtected = true
         }
 
-        guard let containerData = archive.read("META-INF/container.xml"),
-              let opfPath = ContainerXMLParser.rootfilePath(in: containerData) else {
+        guard let containerData = archive.read("META-INF/container.xml", limit: Self.metadataLimit),
+              let rootfile = ContainerXMLParser.rootfilePath(in: containerData),
+              let opfPath = resolve(href: rootfile, relativeTo: "") else {
             throw EPUBError.noContainer
         }
         if let slash = opfPath.lastIndex(of: "/") {
             opfDirectory = String(opfPath[..<slash]) + "/"
         }
-        guard let opfData = archive.read(opfPath) else { throw EPUBError.noOPF }
+        guard let opfData = archive.read(opfPath, limit: Self.metadataLimit) else { throw EPUBError.noOPF }
 
         let opf = OPFParser()
         opf.parse(opfData)
@@ -72,7 +75,7 @@ final class EPUBBook {
         language = opf.language
 
         for item in opf.manifestItems {
-            let resolved = resolve(href: item.href, relativeTo: opfDirectory)
+            guard let resolved = resolve(href: item.href, relativeTo: opfDirectory) else { continue }
             let entry = ManifestItem(id: item.id, href: resolved, mediaType: item.mediaType)
             manifest[item.id] = entry
             manifestByPath[resolved] = entry
@@ -95,17 +98,17 @@ final class EPUBBook {
         var baseDir = ""
 
         if let navID = navItemID, let item = manifest[navID],
-           let data = archive.read(item.href) {
+           let data = archive.read(item.href, limit: Self.metadataLimit) {
             baseDir = directory(of: item.href)
             entries = NavDocParser.entries(in: data)
         } else if let ncx = manifest.values.first(where: { $0.mediaType == "application/x-dtbncx+xml" }),
-                  let data = archive.read(ncx.href) {
+                  let data = archive.read(ncx.href, limit: Self.metadataLimit) {
             baseDir = directory(of: ncx.href)
             entries = NCXParser.entries(in: data)
         }
 
         for (href, title) in entries {
-            let path = resolve(href: href, relativeTo: baseDir)
+            guard let path = resolve(href: href, relativeTo: baseDir) else { continue }
             if navTitles[path] == nil, !title.isEmpty {
                 navTitles[path] = title  // first entry per file wins (chapter level)
             }
@@ -137,10 +140,14 @@ final class EPUBBook {
         let processingCap = 96 << 20  // stop stats work on absurd inputs (96 MiB)
 
         for path in spinePaths {
-            if processed > processingCap { truncated = true; break }
-            guard let data = archive.read(path),
+            let remaining = processingCap - processed
+            guard remaining > 0 else { truncated = true; break }
+            guard let data = archive.read(path, limit: remaining),
                   let xhtml = String(data: data, encoding: .utf8)
-                      ?? String(data: data, encoding: .isoLatin1) else { continue }
+                      ?? String(data: data, encoding: .isoLatin1) else {
+                truncated = true
+                continue
+            }
             processed += data.count
             let body = XHTMLBody.extract(from: xhtml)
             let stats = XHTMLBody.textStats(of: body)
@@ -153,9 +160,13 @@ final class EPUBBook {
                 let title = navTitles[path]
                     ?? XHTMLBody.firstHeading(in: body)
                     ?? XHTMLBody.documentTitle(in: xhtml)
+                let available = textBudget - kept
+                let bytes = body.utf8.count
+                let preview = bytes <= available ? body : String(decoding: body.utf8.prefix(available), as: UTF8.self)
                 chapters.append(Chapter(zipPath: path, title: title,
-                                        bodyHTML: body, textLength: stats.chars))
-                kept += body.utf8.count
+                                        bodyHTML: preview, textLength: stats.chars))
+                kept += min(bytes, available)
+                if bytes > available { truncated = true }
             } else {
                 truncated = true
             }
@@ -167,18 +178,24 @@ final class EPUBBook {
 
     /// Resolve an (optionally percent-encoded) href against a base directory
     /// inside the zip, collapsing "./" and "../" components.
-    func resolve(href: String, relativeTo base: String) -> String {
-        let decoded = href.removingPercentEncoding ?? href
-        let raw = decoded.split(separator: "#")[0]
+    func resolve(href: String, relativeTo base: String) -> String? {
+        let path = String(href.prefix { $0 != "#" })
+        let decoded = path.removingPercentEncoding ?? path
+        guard !decoded.isEmpty, !decoded.hasPrefix("/"), !decoded.contains("\\"),
+              !decoded.utf8.contains(0), !decoded.prefix(while: { $0 != "/" }).contains(":") else {
+            return nil
+        }
         var components = base.split(separator: "/").map(String.init)
-        for part in raw.split(separator: "/") {
+        for part in decoded.split(separator: "/") {
             switch part {
             case ".": continue
-            case "..": if !components.isEmpty { components.removeLast() }
+            case "..":
+                guard !components.isEmpty else { return nil }
+                components.removeLast()
             default: components.append(String(part))
             }
         }
-        return components.joined(separator: "/")
+        return components.isEmpty ? nil : components.joined(separator: "/")
     }
 
     func mediaType(forPath path: String) -> String {
