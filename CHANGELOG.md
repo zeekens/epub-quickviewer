@@ -4,6 +4,12 @@ All notable changes to epub-quickviewer are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com); versions
 correspond to git tags (`v0.2` ↔ `[0.2]`).
 
+## [0.6] - 2026-12-11
+
+### Security
+- Keep directory-based EPUB reads inside the selected book and bound archive and file reads.
+- Sanitize preview content and block external resources from loading automatically in the app and Finder Quick Look.
+
 ## [0.5] - 2026-11-21
 
 ### Added
