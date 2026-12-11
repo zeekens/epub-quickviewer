@@ -25,19 +25,9 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      # This job still builds the legacy ad-hoc artifacts. A notarized
-      # updater publishing workflow must be configured before this guard can
-      # be replaced; do not silently ship 0.8+ without its updater.
-      - name: Require the signed updater release workflow for 0.8+
-        run: |
-          if [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]]; then
-            if (( 10#${BASH_REMATCH[1]} > 0 || 10#${BASH_REMATCH[2]} >= 8 )); then
-              echo "::error::This legacy workflow cannot publish 0.8+. Configure the signed and notarized updater release described in docs/updater.md."
-              exit 1
-            fi
-          fi
-
-      - name: Build
+      - name: Build manual-install package without updater
+        env:
+          QUICKVIEWER_UPDATE_MODE: disabled
         run: ./build.sh
 
       - name: Check previews
@@ -73,12 +63,35 @@ jobs:
             exit 1
           fi
 
+          {
+            printf '%s\n\n' '**Manual install for Apple Silicon macOS.**'
+            printf '%s\n\n' 'Ad-hoc signed, not notarized, and does not include the in-app updater.'
+            cat dist/notes.md
+          } > dist/manual-notes.md
+          mv dist/manual-notes.md dist/notes.md
+
           # Omit extended attributes and AppleDouble files from the ZIP.
           ditto -c -k --norsrc --noextattr --noqtn --keepParent "build/$app" "$zip"
           unpacked=$(mktemp -d)
           trap 'rm -rf "$unpacked"' EXIT
           ditto -x -k "$zip" "$unpacked"
           codesign --verify --deep --strict "$unpacked/$app"
+          signature=$(codesign -dv --verbose=4 "$unpacked/$app" 2>&1)
+          if ! grep -Fxq 'Signature=adhoc' <<< "$signature"; then
+            echo "::error::Manual release must use the expected ad-hoc signature."
+            exit 1
+          fi
+          if [[ -e "$unpacked/$app/Contents/Frameworks/Sparkle.framework" ||
+                -L "$unpacked/$app/Contents/Frameworks/Sparkle.framework" ]]; then
+            echo "::error::Manual release must not include Sparkle."
+            exit 1
+          fi
+          for key in SUFeedURL SUPublicEDKey QuickviewerCIOnly; do
+            if /usr/bin/plutil -extract "$key" xml1 -o - "$unpacked/$app/Contents/Info.plist" >/dev/null 2>&1; then
+              echo "::error::Manual release must not include $key."
+              exit 1
+            fi
+          done
           for plist in Contents/Info.plist Contents/PlugIns/EPUBPreview.appex/Contents/Info.plist; do
             actual=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$unpacked/$app/$plist")
             if [[ "$actual" != "$version" ]]; then
@@ -138,6 +151,7 @@ jobs:
             echo "::error::The release tag no longer identifies the tested commit."
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" "$zip" \
+          printf '%s  %s\n' "$ZIP_SHA256" "${zip##*/}" > dist/SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "$zip" dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "epub-quickviewer ${version}" --notes-file dist/notes.md
