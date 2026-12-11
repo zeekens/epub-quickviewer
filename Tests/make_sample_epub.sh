@@ -77,8 +77,15 @@ make_chapter() {
   } > "$WORK/OEBPS/chapter$n.xhtml"
 }
 
-make_chapter 1 "A Beginning" '<p><img src="images/figure.png" alt="figure"/></p>'
-make_chapter 2 "The Middle Part" ''
+make_chapter 1 "A Beginning" '<p><img src="images/figure.png" alt="figure"/></p>
+<p id="note">First note</p><p id="note">Duplicate note</p>
+<p id="ch1">Book-authored ID</p>
+<p><a href="#ch1">Book-authored target</a>
+<a href="chapter2.xhtml#caf%C3%A9">Next chapter note</a>
+<a href="nav.xhtml#missing">Unrendered target</a></p>'
+make_chapter 2 "The Middle Part" '<p id="note">Second note</p><p id="café">Encoded note</p>
+<p><a href="#note">Second chapter note</a>
+<a href="chapter1.xhtml#note">Previous chapter note</a></p>'
 make_chapter 3 "An End" '<p><img src="../OEBPS/images/figure.png" alt="relative"/></p>'
 
 # Tiny valid PNGs (1x1 blue for cover, 1x1 green for figure)

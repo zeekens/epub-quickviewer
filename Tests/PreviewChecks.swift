@@ -15,6 +15,21 @@ struct PreviewChecks {
         precondition(zipHTML.contains("<h1>A Beginning</h1>"))
         precondition(zipHTML.contains("src=\"data:image/png;base64,"))
 
+        // The merged preview has two chapters with the same authored IDs.
+        // Generated targets are unique, and both local and relative links
+        // point to the chapter that actually owns the corresponding note.
+        precondition(zipHTML.contains(#"id="ch0-a-bm90ZQ">First note"#))
+        precondition(zipHTML.contains(#"id="ch1-a-bm90ZQ">Second note"#))
+        precondition(zipHTML.contains(#"<p>Duplicate note</p>"#))
+        precondition(zipHTML.contains(##"href="#ch1-a-bm90ZQ">Second chapter note"##))
+        precondition(zipHTML.contains(##"href="#ch0-a-bm90ZQ">Previous chapter note"##))
+        precondition(zipHTML.contains(##"href="#ch1-a-Y2Fmw6k">Next chapter note"##))
+        precondition(zipHTML.contains(#"id="ch1-a-Y2Fmw6k">Encoded note"#))
+        precondition(zipHTML.contains(##"href="#ch0-a-Y2gx">Book-authored target"##))
+        precondition(zipHTML.contains(#"id="ch0-a-Y2gx">Book-authored ID"#))
+        precondition(zipHTML.contains(##"href="#ch1">Two"##))
+        precondition(zipHTML.contains(#"<a>Unrendered target</a>"#))
+
         let directory = DirectoryContainer(root: directoryURL)!
         precondition(directory.read("mimetype", limit: mime.count) == mime)
         precondition(directory.read("mimetype", limit: mime.count - 1) == nil)
