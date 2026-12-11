@@ -17,3 +17,5 @@ jobs:
       - run: Tests/check_preview.sh
       - run: Tests/check_install.sh
       - run: Tests/check_archive_memory.sh
+      - name: Compile updater and verify bundle policy (no secrets)
+        run: Tests/check_updater_build.sh

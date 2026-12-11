@@ -53,10 +53,12 @@ Book content is treated as untrusted input.
 
 ```sh
 ./build.sh     # → build/EPUB Quickviewer.app (ad-hoc signed, arm64)
-./install.sh   # → /Applications, registers the Quick Look extension
+./install.sh   # → /Applications, registers the development Quick Look extension
 ```
 
-Then select an `.epub` in Finder and press space.
+Then select an `.epub` in Finder and press space. This development installer
+never replaces a signed or updater-enabled copy. If you have a release
+installed, keep it and use its in-app updater or a notarized download.
 
 For a notarized release, open the downloaded archive, move the app to
 **Applications**, and launch it once to register Quick Look.

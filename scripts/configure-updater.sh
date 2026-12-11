@@ -7,9 +7,16 @@ plist_set() { /usr/bin/plutil -replace "$2" "$3" "$4" "$1"; }
 plist_add() { /usr/bin/plutil -insert "$2" "$3" "$4" "$1"; }
 
 CODE_SIGN_IDENTITY=${QUICKVIEWER_CODE_SIGN_IDENTITY:-}
-if [[ "$UPDATE_MODE" == release ]]; then
-    [[ "$CODE_SIGN_IDENTITY" == 'Developer ID Application: '* ]] ||
-        updater_error 'a Developer ID Application identity is required for public updater builds.'
+if [[ "$UPDATE_MODE" == release || "$UPDATE_MODE" == ci ]]; then
+    if [[ "$UPDATE_MODE" == release ]]; then
+        [[ "$CODE_SIGN_IDENTITY" == 'Developer ID Application: '* ]] ||
+            updater_error 'a Developer ID Application identity is required for public updater builds.'
+    else
+        # Compile and inspect production-shaped bundles without accessing any
+        # signing identities. The result is not runnable or distributable.
+        [[ -z "$CODE_SIGN_IDENTITY" ]] || updater_error 'CI mode does not accept a signing identity.'
+        CODE_SIGN_IDENTITY=-
+    fi
     feed_url='https://github.com/zeekens/epub-quickviewer/releases/download/appcast/appcast.xml'
 elif [[ "$UPDATE_MODE" == fixture ]]; then
     [[ "$CODE_SIGN_IDENTITY" == 'Apple Development: '* ]] ||
@@ -57,6 +64,10 @@ configure_updater() {
         plist_add "$app_plist" NSAppTransportSecurity -xml '<dict><key>NSAllowsLocalNetworking</key><true/></dict>'
     else
         bundle_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw "$app_plist")
+    fi
+
+    if [[ "$UPDATE_MODE" == ci ]]; then
+        plist_add "$app_plist" QuickviewerCIOnly -bool YES
     fi
 
     plist_add "$app_plist" SUFeedURL -string "$feed_url"

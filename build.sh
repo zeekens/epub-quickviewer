@@ -5,7 +5,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TARGET="arm64-apple-macos13.0"
+UPDATE_MODE=${QUICKVIEWER_UPDATE_MODE:-disabled}
 BUILD=build
+# A compile-only PR check must not replace the ordinary installer input.
+if [[ "$UPDATE_MODE" == ci ]]; then BUILD=build/ci-updater; fi
 APP="$BUILD/EPUB Quickviewer.app"
 APPEX="$APP/Contents/PlugIns/EPUBPreview.appex"
 CORE=(Sources/Core/ZipArchive.swift Sources/Core/EPUBBook.swift Sources/Core/PreviewBuilder.swift)
@@ -15,7 +18,6 @@ SWIFTC=(swiftc -O -target "$TARGET" -I Sources/CPreviewSupport -Xcc "-I$SDK/usr/
 rm -rf "$BUILD"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APPEX/Contents/MacOS"
 
-UPDATE_MODE=${QUICKVIEWER_UPDATE_MODE:-disabled}
 APP_ENTITLEMENTS=Resources/app.entitlements
 CODE_SIGN_IDENTITY=-
 APP_SWIFTC=()

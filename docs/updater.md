@@ -32,6 +32,13 @@ Gatekeeper, or uses production keys. An ad-hoc-signed probe fails to load
 Sparkle with hardened runtime library validation enabled, so use a same-team
 certificate for these builds; do not disable library validation.
 
+The PR check also compiles the Sparkle-enabled reader with production feed
+and sandbox settings using an ad-hoc signature and a freshly generated public
+test key. It checks the resulting configuration, signed entitlements, and
+installer separation. This CI-only build is not launched or packaged, does
+not use any release secrets, and does not replace the real UI or notarized
+distribution tests.
+
 ## Release preparation (not enabled in the legacy GitHub workflow)
 
 1. Establish a dedicated Ed25519 release identity and securely retain the
@@ -68,6 +75,7 @@ certificate for these builds; do not disable library validation.
    before replacing the signed appcast asset that advertises it. Use a
    staged feed and a quarantined, notarized package to verify macOS's real
    distribution path, including a Finder Quick Look preview after upgrade.
+   Require that test on the protected release job before publishing.
    The current tag workflow deliberately blocks new updater releases until
    it has been wired to this notarized pipeline.
 
