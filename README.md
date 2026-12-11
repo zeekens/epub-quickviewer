@@ -31,7 +31,7 @@ All three share the same core (`Sources/Core/`):
 
 Page count is estimated as *(characters incl. spaces) / 1800*, the common
 print-page approximation, computed over the whole book even when the rendered
-preview is truncated by the text budget.
+preview is truncated by the text budget, subject to the chapter processing limits.
 
 ## Security posture
 
@@ -42,8 +42,10 @@ Book content is treated as untrusted input.
   PNG, JPEG, GIF, and WebP data. The standalone app also disables JavaScript.
 - Explicit web, mail, and in-page links are supported. Images must come from
   the book or be embedded as supported raster data.
-- Archive reads enforce file, entry, and chapter-processing limits before
-  allocation. The preview has separate text and image output budgets.
+- Archive reads cap individual entries, total read attempts, and total I/O and
+  inflation work. Large or incomplete books can produce a partial preview.
+- The final HTML is capped at 16 MB in the app and 8 MB in Finder Quick Look.
+  Embedded raster images also have limits on data size, dimensions, and frame count.
 - Directory EPUBs only read regular files beneath the book directory.
   Symlinks within the book tree are rejected.
 - The Quick Look extension and app run in the App Sandbox with read-only

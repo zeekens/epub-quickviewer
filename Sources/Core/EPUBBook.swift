@@ -40,7 +40,9 @@ final class EPUBBook {
     private(set) var navTitles: [String: String] = [:]       // zip path → TOC title
 
     private static let metadataLimit = 4 << 20
+    private static let chapterLimit = 16 << 20
     private var opfDirectory = ""
+    private var hasMissingSpineReferences = false
 
     init(url: URL) throws {
         var isDirectory: ObjCBool = false
@@ -58,7 +60,9 @@ final class EPUBBook {
             isDRMProtected = true
         }
 
-        guard let containerData = archive.read("META-INF/container.xml", limit: Self.metadataLimit),
+        var metadataBudget = EPUBReadBudget(reads: 4, bytes: 32 << 20)
+        guard let containerData = archive.read("META-INF/container.xml", limit: Self.metadataLimit,
+                                               budget: &metadataBudget),
               let rootfile = ContainerXMLParser.rootfilePath(in: containerData),
               let opfPath = resolve(href: rootfile, relativeTo: "") else {
             throw EPUBError.noContainer
@@ -66,12 +70,14 @@ final class EPUBBook {
         if let slash = opfPath.lastIndex(of: "/") {
             opfDirectory = String(opfPath[..<slash]) + "/"
         }
-        guard let opfData = archive.read(opfPath, limit: Self.metadataLimit) else { throw EPUBError.noOPF }
+        guard let opfData = archive.read(opfPath, limit: Self.metadataLimit, budget: &metadataBudget) else {
+            throw EPUBError.noOPF
+        }
 
         let opf = OPFParser()
         opf.parse(opfData)
-        if let t = opf.title, !t.isEmpty { title = t }
-        authors = opf.creators
+        if let t = opf.title, !t.isEmpty { title = Self.displayText(t, limit: 1_024) }
+        authors = opf.creators.prefix(16).map { Self.displayText($0, limit: 256) }
         language = opf.language
 
         for item in opf.manifestItems {
@@ -82,6 +88,7 @@ final class EPUBBook {
         }
 
         spinePaths = opf.spineIDRefs.compactMap { manifest[$0]?.href }
+        hasMissingSpineReferences = spinePaths.count != opf.spineIDRefs.count
 
         // Cover: EPUB3 "cover-image" property, else EPUB2 <meta name="cover">.
         if let coverID = opf.coverImagePropertyID ?? opf.coverMetaContent,
@@ -89,20 +96,20 @@ final class EPUBBook {
             coverPath = item.href
         }
 
-        loadNavTitles(navItemID: opf.navItemID)
+        loadNavTitles(navItemID: opf.navItemID, budget: &metadataBudget)
     }
 
     /// Chapter titles from the navigation document: EPUB3 nav, else NCX.
-    private func loadNavTitles(navItemID: String?) {
+    private func loadNavTitles(navItemID: String?, budget: inout EPUBReadBudget) {
         var entries: [(href: String, title: String)] = []
         var baseDir = ""
 
         if let navID = navItemID, let item = manifest[navID],
-           let data = archive.read(item.href, limit: Self.metadataLimit) {
+           let data = archive.read(item.href, limit: Self.metadataLimit, budget: &budget) {
             baseDir = directory(of: item.href)
             entries = NavDocParser.entries(in: data)
         } else if let ncx = manifest.values.first(where: { $0.mediaType == "application/x-dtbncx+xml" }),
-                  let data = archive.read(ncx.href, limit: Self.metadataLimit) {
+                  let data = archive.read(ncx.href, limit: Self.metadataLimit, budget: &budget) {
             baseDir = directory(of: ncx.href)
             entries = NCXParser.entries(in: data)
         }
@@ -110,7 +117,7 @@ final class EPUBBook {
         for (href, title) in entries {
             guard let path = resolve(href: href, relativeTo: baseDir) else { continue }
             if navTitles[path] == nil, !title.isEmpty {
-                navTitles[path] = title  // first entry per file wins (chapter level)
+                navTitles[path] = Self.displayText(title, limit: 512)
             }
         }
     }
@@ -131,8 +138,13 @@ final class EPUBBook {
     /// `textBudget` bytes, so huge books stay fast to render) while counting
     /// text across the *entire* book for the page/word estimate.
     func analyze(textBudget: Int) -> Analysis {
+        var budget = EPUBReadBudget()
+        return analyze(textBudget: textBudget, budget: &budget)
+    }
+
+    func analyze(textBudget: Int, budget: inout EPUBReadBudget) -> Analysis {
         var chapters: [Chapter] = []
-        var truncated = false
+        var truncated = hasMissingSpineReferences
         var kept = 0
         var chars = 0
         var words = 0
@@ -141,8 +153,8 @@ final class EPUBBook {
 
         for path in spinePaths {
             let remaining = processingCap - processed
-            guard remaining > 0 else { truncated = true; break }
-            guard let data = archive.read(path, limit: remaining),
+            guard remaining > 0, !budget.exhausted else { truncated = true; break }
+            guard let data = archive.read(path, limit: min(remaining, Self.chapterLimit), budget: &budget),
                   let xhtml = String(data: data, encoding: .utf8)
                       ?? String(data: data, encoding: .isoLatin1) else {
                 truncated = true
@@ -163,7 +175,8 @@ final class EPUBBook {
                 let available = textBudget - kept
                 let bytes = body.utf8.count
                 let preview = bytes <= available ? body : PreviewSourcePrefix.truncate(body, to: available)
-                chapters.append(Chapter(zipPath: path, title: title,
+                chapters.append(Chapter(zipPath: path,
+                                        title: title.map { Self.displayText($0, limit: 512) },
                                         bodyHTML: preview, textLength: stats.chars))
                 kept += min(bytes, available)
                 if bytes > available { truncated = true }
@@ -174,6 +187,14 @@ final class EPUBBook {
 
         let pages = max(1, Int((Double(chars) / 1800.0).rounded()))
         return Analysis(chapters: chapters, truncated: truncated, pages: pages, words: words)
+    }
+
+    private static func displayText(_ text: String, limit: Int) -> String {
+        let bytes = text.utf8
+        guard bytes.count > limit else { return text }
+        var end = bytes.index(bytes.startIndex, offsetBy: limit)
+        while bytes[end] & 0xC0 == 0x80 { bytes.formIndex(before: &end) }
+        return String(decoding: bytes[..<end], as: UTF8.self) + "…"
     }
 
     /// Resolve an (optionally percent-encoded) href against a base directory
