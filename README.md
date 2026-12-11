@@ -59,8 +59,13 @@ Book content is treated as untrusted input.
 ```
 
 Then select an `.epub` in Finder and press space. This development installer
-never replaces a signed or updater-enabled copy. If you have a release
-installed, keep it and use its in-app updater or a notarized download.
+never replaces a Developer ID-signed or updater-enabled copy. If you have
+one of those installed, use its in-app updater or a notarized download.
+
+GitHub tag releases are manual Apple Silicon builds with an ad-hoc signature,
+not notarized, and without the in-app updater. The ZIP's SHA-256 checksum is
+included with the release. Updater-enabled builds still have separate signing
+and notarization requirements.
 
 For a notarized release, open the downloaded archive, move the app to
 **Applications**, and launch it once to register Quick Look.
