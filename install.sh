@@ -18,6 +18,40 @@ verify_bundle() {
         codesign --verify --deep --strict "$bundle"
 }
 
+is_developer_bundle() {
+    local bundle="$1" info="$1/Contents/Info.plist" signature key
+    signature=$(codesign -dv --verbose=4 "$bundle" 2>&1) || return
+    # The source-tree installer is only for updater-free ad-hoc builds. Use a
+    # notarized download or the in-app updater for distribution installs.
+    grep -Fxq 'Signature=adhoc' <<< "$signature" || return 1
+    for key in SUFeedURL SUPublicEDKey QuickviewerCIOnly; do
+        if /usr/bin/plutil -extract "$key" xml1 -o - "$info" >/dev/null 2>&1; then
+            return 1
+        fi
+    done
+    [[ ! -e "$bundle/Contents/Frameworks/Sparkle.framework" &&
+       ! -L "$bundle/Contents/Frameworks/Sparkle.framework" ]]
+}
+
+check_developer_destination() {
+    local dest="$1"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        return 0
+    fi
+    if [ ! -d "$dest" ] || [ -L "$dest" ]; then
+        echo "Refusing to replace non-bundle destination: $dest" >&2
+        return 1
+    fi
+    if ! verify_bundle "$dest"; then
+        echo "Refusing to replace an unverified existing bundle: $dest" >&2
+        return 1
+    fi
+    if ! is_developer_bundle "$dest"; then
+        echo "Keeping the signed or updater-enabled app at $dest. Update it from the app or use a notarized download." >&2
+        return 1
+    fi
+}
+
 install_bundle() (
     local src="$1" dest="$2" stage staged mode=exclusive previous_identity= new_identity= preserve_stage=0
     # Stage beside the destination so both names are on the same filesystem.
@@ -36,16 +70,13 @@ install_bundle() (
     staged="$stage/$APP_NAME"
     ditto "$src" "$staged" || return
     verify_bundle "$staged" || return
+    if ! is_developer_bundle "$staged"; then
+        echo "This installer only accepts updater-free ad-hoc builds. For a release, use a notarized download instead." >&2
+        return 1
+    fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-        if [ ! -d "$dest" ] || [ -L "$dest" ]; then
-            echo "Refusing to replace non-bundle destination: $dest" >&2
-            return 1
-        fi
         previous_identity=$(stat -f '%d:%i' "$dest") || return
-        if ! verify_bundle "$dest"; then
-            echo "Refusing to replace an unverified existing bundle: $dest" >&2
-            return 1
-        fi
+        check_developer_destination "$dest" || return
         mode=swap
         # The staging path may contain the old app after exchange. Do not
         # remove it until its identity and signature have been checked there.
@@ -61,7 +92,7 @@ install_bundle() (
     fi
     if [ "$mode" = swap ]; then
         if [ "$(stat -f '%d:%i' "$staged" 2>/dev/null)" != "$previous_identity" ] ||
-            ! verify_bundle "$staged"; then
+            ! verify_bundle "$staged" || ! is_developer_bundle "$staged"; then
             echo "Destination changed during installation; restoring the previous item." >&2
             if ! rename_bundle "$staged" "$dest" swap "$new_identity"; then
                 echo "Could not restore automatically. The displaced item has not been deleted." >&2
@@ -98,14 +129,18 @@ SWIFT
 }
 
 main() {
-    local src="build/$APP_NAME" dest_dir=/Applications dest
+    local src="build/$APP_NAME" dest_dir=/Applications other_dir="$HOME/Applications" dest
     [ -d "$src" ] || { echo "run ./build.sh first" >&2; return 1; }
 
     # Prefer /Applications; fall back to ~/Applications when not writable.
     if [ ! -w "$dest_dir" ]; then
         dest_dir="$HOME/Applications"
-        mkdir -p "$dest_dir"
+        other_dir=/Applications
     fi
+    # Installing a second copy can also replace the active Quick Look handler.
+    # Do not shadow a protected copy just because the other folder is writable.
+    check_developer_destination "$other_dir/$APP_NAME" || return
+    mkdir -p "$dest_dir" || return
     dest="$dest_dir/$APP_NAME"
 
     echo "==> Installing to $dest"

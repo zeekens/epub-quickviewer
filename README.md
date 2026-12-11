@@ -4,8 +4,8 @@ A lightweight native macOS EPUB viewer with a **Quick Look extension** — selec
 any `.epub` in Finder and press **space** to instantly see the book's cover,
 metadata, estimated page count, table of contents, and full text.
 
-Built entirely with the Command Line Tools (`swiftc`) — no Xcode, no
-dependencies, no Xcode project.
+Built with the Command Line Tools (`swiftc`); no Xcode project or IDE needed.
+Only builds with the in-app updater use the pinned Sparkle framework.
 
 ![Quick Look preview showing cover, metadata, page estimate and contents](docs/screenshot.png)
 
@@ -53,22 +53,34 @@ Book content is treated as untrusted input.
 
 ```sh
 ./build.sh     # → build/EPUB Quickviewer.app (ad-hoc signed, arm64)
-./install.sh   # → /Applications, registers the Quick Look extension
+./install.sh   # → /Applications, registers the development Quick Look extension
 ```
 
-Then select an `.epub` in Finder and press space.
+Then select an `.epub` in Finder and press space. This development installer
+never replaces a signed or updater-enabled copy. If you have a release
+installed, keep it and use its in-app updater or a notarized download.
 
-If you downloaded a release zip instead of building locally, clear the
-quarantine flag after unzipping (the app is ad-hoc signed, not notarized):
-
-```sh
-xattr -dr com.apple.quarantine "EPUB Quickviewer.app"
-mv "EPUB Quickviewer.app" /Applications/
-open "/Applications/EPUB Quickviewer.app"   # launch once to register
-```
+For a notarized release, open the downloaded archive, move the app to
+**Applications**, and launch it once to register Quick Look.
 
 If another app's preview shows instead, prioritize this one under
 **System Settings → General → Login Items & Extensions → Quick Look**.
+
+## In-app updates
+
+On a release that includes the updater, choose **EPUB Quickviewer → Check for
+Updates…**. If an update is available, choose **Install Update** and then
+**Install and Relaunch** if prompted. Quickviewer downloads it inside the app, verifies
+the signed update before unpacking it, and replaces the app and Quick Look
+extension together.
+
+There are no automatic checks or installs. Checking uses the signed official
+release feed and sends no book details or system profile. Finder Quick Look
+never checks for updates. An older build without the updater (including 0.7)
+needs a one-time manual installation of a newer, updater-enabled release.
+
+See [building, testing, and publishing updater releases](docs/updater.md).
+The default development build omits the updater.
 
 ## Testing
 
