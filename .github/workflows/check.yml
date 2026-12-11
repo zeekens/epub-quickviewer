@@ -15,3 +15,4 @@ jobs:
           persist-credentials: false
       - run: ./build.sh
       - run: Tests/check_preview.sh
+      - run: Tests/check_install.sh

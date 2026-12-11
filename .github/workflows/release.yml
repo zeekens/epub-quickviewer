@@ -31,6 +31,9 @@ jobs:
       - name: Check previews
         run: Tests/check_preview.sh
 
+      - name: Check installer in scratch
+        run: Tests/check_install.sh
+
       - name: Package and verify
         id: package
         run: |
