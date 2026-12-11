@@ -19,38 +19,30 @@ enum PreviewBuilder {
     }
 
     static func render(_ book: EPUBBook, textBudget: Int = 4_000_000,
-                       htmlBudget: Int = maxHTMLBytes) -> Rendering {
-        var archiveBudget = EPUBReadBudget()
-        let analysis = book.analyze(textBudget: textBudget, budget: &archiveBudget)
-        let chapters = analysis.chapters
-        var truncated = analysis.truncated
-        let pages = analysis.pages
-        let words = analysis.words
-
+                       htmlBudget: Int = maxHTMLBytes,
+                       archiveBudget: EPUBReadBudget = EPUBReadBudget()) -> Rendering {
+        var archiveBudget = archiveBudget
+        var truncated = false
         var images = ImageBudget()
-        // Reserve the page shell and notice regardless of which limit is hit.
+        // Reserve the fixed parts of the page and room for the reading stats,
+        // which are finalized after the cover and chapter illustrations.
         let limit = min(max(htmlBudget, 64_000), maxHTMLBytes)
-        var remaining = limit - shell(title: book.title, body: "").utf8.count - truncationNotice.utf8.count
+        let factsBudget = 256
+        var remaining = limit - shell(title: book.title, body: "").utf8.count
+                      - truncationNotice.utf8.count - factsBudget
 
-        // Header ---------------------------------------------------------
         let headerStart = "<header class=\"book-header\">"
-        var header = "<div class=\"book-meta\">"
-        header += "<h1 class=\"book-title\">\(escape(book.title))</h1>"
+        var metadata = "<div class=\"book-meta\">"
+        metadata += "<h1 class=\"book-title\">\(escape(book.title))</h1>"
         if !book.authors.isEmpty {
-            header += "<p class=\"book-author\">\(escape(book.authors.joined(separator: ", ")))</p>"
+            metadata += "<p class=\"book-author\">\(escape(book.authors.joined(separator: ", ")))</p>"
         }
-        var facts = ["\(chapters.count) chapter\(chapters.count == 1 ? "" : "s")",
-                     "≈ \(pages) page\(pages == 1 ? "" : "s")"]
-        if words > 0 { facts.append("\(formatCount(words)) words") }
-        if book.isDRMProtected { facts.append("DRM-protected") }
-        header += "<p class=\"book-facts\">\(facts.joined(separator: " &nbsp;·&nbsp; "))</p>"
-        header += "</div></header>"
-
+        var headerEnd = "</div></header>"
         if book.isDRMProtected {
-            header += "<p class=\"notice\">This book is DRM-protected; its text cannot be displayed.</p>"
+            headerEnd += "<p class=\"notice\">This book is DRM-protected; its text cannot be displayed.</p>"
         }
         var body = headerStart
-        remaining -= headerStart.utf8.count + header.utf8.count
+        remaining -= headerStart.utf8.count + metadata.utf8.count + headerEnd.utf8.count
         if let coverPath = book.coverPath,
            let uri = dataURI(forPath: coverPath, in: book, images: &images,
                              archiveBudget: &archiveBudget, htmlSpace: remaining - 64) {
@@ -58,8 +50,9 @@ enum PreviewBuilder {
             body += cover
             remaining -= cover.utf8.count
         }
-        body += header
 
+        var analysis = book.preparePreview(textBudget: textBudget, budget: &archiveBudget)
+        let chapters = analysis.chapters
         // A spine path can appear more than once. Cross-document links use
         // its first preview occurrence; fragment-only links use this section.
         var chapterIndices: [String: Int] = [:]
@@ -81,8 +74,26 @@ enum PreviewBuilder {
                                          nodesRemaining: &nodesRemaining)
             remaining = rendered.bytesRemaining
             renderedChapters.append(rendered)
-            if rendered.truncated { truncated = true; break }
+            if rendered.skippedSubtree { truncated = true }
+            if rendered.reachedLimit { truncated = true; break }
         }
+
+        book.collectRemainingStatistics(&analysis, budget: &archiveBudget)
+        let pages = analysis.pages
+        let words = analysis.words
+        let chapterCount = renderedChapters.count
+        var facts = ["\(chapterCount) chapter\(chapterCount == 1 ? "" : "s")",
+                     "≈ \(pages) page\(pages == 1 ? "" : "s")"]
+        if words > 0 { facts.append("\(formatCount(words)) words") }
+        if book.isDRMProtected { facts.append("DRM-protected") }
+        let factsHTML = "<p class=\"book-facts\">\(facts.joined(separator: " &nbsp;·&nbsp; "))</p>"
+        body += metadata
+        if factsHTML.utf8.count <= factsBudget {
+            body += factsHTML
+            remaining -= factsHTML.utf8.count
+        }
+        body += headerEnd
+        remaining += factsBudget
 
         // Reserve chapter content first so long tables of contents cannot
         // displace the text. Include entries only for rendered sections.
@@ -123,7 +134,7 @@ enum PreviewBuilder {
             body += "</section>"
         }
 
-        if truncated || images.limited || archiveBudget.exhausted {
+        if truncated || analysis.truncated || images.limited || archiveBudget.exhausted {
             body += truncationNotice
         }
 
@@ -181,10 +192,11 @@ enum PreviewBuilder {
         var tail = ""
         var anchors: Set<String> = []
         var bytesRemaining: Int
-        var truncated = false
+        var reachedLimit = false
+        var skippedSubtree = false
 
         mutating func reserve(_ count: Int) -> Bool {
-            guard count <= bytesRemaining else { truncated = true; return false }
+            guard count <= bytesRemaining else { reachedLimit = true; return false }
             bytesRemaining -= count
             return true
         }
@@ -194,31 +206,36 @@ enum PreviewBuilder {
         }
 
         mutating func appendText(_ text: String) {
-            // Escaping expands a scalar into at most six bytes. The fast
-            // path avoids scanning again when all escaped text must fit.
-            if text.utf8.count <= bytesRemaining / 6 {
-                append(PreviewBuilder.escape(text))
-                return
-            }
-            let scalars = text.unicodeScalars
-            var end = scalars.startIndex
-            var used = 0
-            while end < scalars.endIndex {
-                let scalar = scalars[end]
-                let count: Int
-                switch scalar {
-                case "\"": count = 6
-                case "&": count = 5
-                case "<", ">": count = 4
-                default: count = scalar.utf8.count
-                }
-                guard count <= bytesRemaining - used else { break }
-                used += count
-                scalars.formIndex(after: &end)
-            }
-            append(PreviewBuilder.escape(String(scalars[..<end])))
-            truncated = end != scalars.endIndex
+            let escaped = PreviewBuilder.escapeTextPrefix(text, to: bytesRemaining)
+            append(escaped.html)
+            if escaped.truncated { reachedLimit = true }
         }
+    }
+
+    /// The output budget applies after escaping, but the cut must stay at a
+    /// grapheme boundary in the original text.
+    static func escapeTextPrefix(_ text: String, to byteLimit: Int) -> (html: String, truncated: Bool) {
+        // Escaping expands each UTF-8 byte into at most six bytes.
+        if text.utf8.count <= byteLimit / 6 { return (escape(text), false) }
+
+        var end = text.startIndex
+        var remaining = byteLimit
+        while end < text.endIndex {
+            let next = text.index(after: end)
+            var escapedBytes = 0
+            for byte in text[end..<next].utf8 {
+                switch byte {
+                case 0x22: escapedBytes += 6  // &quot;
+                case 0x26: escapedBytes += 5  // &amp;
+                case 0x3C, 0x3E: escapedBytes += 4  // &lt; or &gt;
+                default: escapedBytes += 1
+                }
+            }
+            guard escapedBytes <= remaining else { break }
+            remaining -= escapedBytes
+            end = next
+        }
+        return (escape(String(text[..<end])), end != text.endIndex)
     }
 
     private static func renderChapter(_ html: String, path: String, index: Int,
@@ -251,10 +268,10 @@ enum PreviewBuilder {
                                     nodesRemaining: inout Int, chapterIndex: Int,
                                     link: (String) -> ChapterLink?, image: (String, Int) -> String?) {
         guard first != nil else { return }
-        guard depth < 128 else { output.truncated = true; return }
+        guard depth < 128 else { output.skippedSubtree = true; return }
         var next = first
-        while let node = next, !output.truncated {
-            guard nodesRemaining > 0 else { output.truncated = true; return }
+        while let node = next, !output.reachedLimit {
+            guard nodesRemaining > 0 else { output.reachedLimit = true; return }
             nodesRemaining -= 1
             next = node.pointee.next
 
@@ -278,7 +295,7 @@ enum PreviewBuilder {
                     // Preserve a target on an image or a flattened element
                     // without restoring the original element or its attributes.
                     output.append("<span id=\"\(anchor)\"></span>")
-                    if output.truncated { return }
+                    if output.reachedLimit { return }
                     output.anchors.insert(anchor)
                 }
 

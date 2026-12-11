@@ -53,7 +53,10 @@ entries = "".join(
     f"<p>Field note {number}. North of the ridge &amp; west of the valley, the trail follows the river.</p>"
     for number in range(1200)
 )
-chapter.write_text(chapter.read_text().replace("</body>", illustration + entries + "</body>"))
+# A nested inset in the illustrated chapter is followed by ordinary body text.
+inset = "<div>" * 130 + "<p>Deep inset caption</p>" + "</div>" * 130
+sibling = "<p>Continue reading beside the illustration</p>"
+chapter.write_text(chapter.read_text().replace("</body>", illustration + inset + sibling + entries + "</body>"))
 PY
 
 SDK="$(xcrun --sdk macosx --show-sdk-path)"

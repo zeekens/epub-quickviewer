@@ -128,65 +128,67 @@ final class EPUBBook {
     }
 
     struct Analysis {
-        let chapters: [Chapter]
-        let truncated: Bool
-        let pages: Int      // ≈ printed pages: (chars incl. spaces) / 1800
-        let words: Int
+        fileprivate(set) var chapters: [Chapter] = []
+        fileprivate(set) var truncated: Bool
+        fileprivate(set) var words = 0
+        fileprivate var chars = 0
+        fileprivate var nextChapter = 0
+        fileprivate var processedBytes = 0
+
+        // ≈ printed pages: (chars, including spaces) / 1800.
+        var pages: Int { max(1, Int((Double(chars) / 1800.0).rounded())) }
     }
 
-    /// Single pass over the spine: extracts chapter bodies (kept only up to
-    /// `textBudget` bytes, so huge books stay fast to render) while counting
-    /// text across the *entire* book for the page/word estimate.
-    func analyze(textBudget: Int) -> Analysis {
-        var budget = EPUBReadBudget()
-        return analyze(textBudget: textBudget, budget: &budget)
-    }
-
-    func analyze(textBudget: Int, budget: inout EPUBReadBudget) -> Analysis {
-        var chapters: [Chapter] = []
-        var truncated = hasMissingSpineReferences
+    /// Keep only the chapter text needed for display. The renderer can spend
+    /// the remaining archive budget on artwork before counting later chapters.
+    func preparePreview(textBudget: Int, budget: inout EPUBReadBudget) -> Analysis {
+        var analysis = Analysis(truncated: hasMissingSpineReferences)
         var kept = 0
-        var chars = 0
-        var words = 0
-        var processed = 0
-        let processingCap = 96 << 20  // stop stats work on absurd inputs (96 MiB)
+        while kept < textBudget, let chapter = readChapter(for: &analysis, budget: &budget) {
+            let title = navTitles[chapter.path]
+                ?? XHTMLBody.firstHeading(in: chapter.body)
+                ?? XHTMLBody.documentTitle(in: chapter.xhtml)
+            let available = textBudget - kept
+            let bytes = chapter.body.utf8.count
+            let preview = bytes <= available ? chapter.body : PreviewSourcePrefix.truncate(chapter.body, to: available)
+            analysis.chapters.append(Chapter(zipPath: chapter.path,
+                                             title: title.map { Self.displayText($0, limit: 512) },
+                                             bodyHTML: preview, textLength: chapter.textLength))
+            kept += min(bytes, available)
+            if bytes > available { analysis.truncated = true }
+        }
+        if analysis.nextChapter < spinePaths.count { analysis.truncated = true }
+        return analysis
+    }
 
-        for path in spinePaths {
-            let remaining = processingCap - processed
-            guard remaining > 0, !budget.exhausted else { truncated = true; break }
+    /// Resume at the first unread chapter with whatever budget remains.
+    func collectRemainingStatistics(_ analysis: inout Analysis, budget: inout EPUBReadBudget) {
+        while readChapter(for: &analysis, budget: &budget) != nil {}
+    }
+
+    private func readChapter(for analysis: inout Analysis, budget: inout EPUBReadBudget)
+        -> (path: String, xhtml: String, body: String, textLength: Int)? {
+        let processingCap = 96 << 20
+        while analysis.nextChapter < spinePaths.count {
+            let remaining = processingCap - analysis.processedBytes
+            guard remaining > 0, !budget.exhausted else { return nil }
+
+            let path = spinePaths[analysis.nextChapter]
+            analysis.nextChapter += 1
             guard let data = archive.read(path, limit: min(remaining, Self.chapterLimit), budget: &budget),
                   let xhtml = String(data: data, encoding: .utf8)
                       ?? String(data: data, encoding: .isoLatin1) else {
-                truncated = true
+                analysis.truncated = true
                 continue
             }
-            processed += data.count
+            analysis.processedBytes += data.count
             let body = XHTMLBody.extract(from: xhtml)
             let stats = XHTMLBody.textStats(of: body)
-            // Count spaces between words toward the page estimate, matching
-            // the "1800 characters incl. spaces per page" convention.
-            chars += stats.chars + stats.words
-            words += stats.words
-
-            if kept < textBudget {
-                let title = navTitles[path]
-                    ?? XHTMLBody.firstHeading(in: body)
-                    ?? XHTMLBody.documentTitle(in: xhtml)
-                let available = textBudget - kept
-                let bytes = body.utf8.count
-                let preview = bytes <= available ? body : PreviewSourcePrefix.truncate(body, to: available)
-                chapters.append(Chapter(zipPath: path,
-                                        title: title.map { Self.displayText($0, limit: 512) },
-                                        bodyHTML: preview, textLength: stats.chars))
-                kept += min(bytes, available)
-                if bytes > available { truncated = true }
-            } else {
-                truncated = true
-            }
+            analysis.chars += stats.chars + stats.words
+            analysis.words += stats.words
+            return (path, xhtml, body, stats.chars)
         }
-
-        let pages = max(1, Int((Double(chars) / 1800.0).rounded()))
-        return Analysis(chapters: chapters, truncated: truncated, pages: pages, words: words)
+        return nil
     }
 
     private static func displayText(_ text: String, limit: Int) -> String {
