@@ -92,12 +92,48 @@ final class ZipArchive: EPUBContainer {
     private(set) var entries: [String: Entry] = [:]
 
     init?(url: URL) {
-        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              info.isRegularFile == true, let size = info.fileSize, size <= Self.maxArchiveSize,
-              let mapped = try? Data(contentsOf: url, options: .alwaysMapped),
-              mapped.count <= Self.maxArchiveSize else { return nil }
-        data = mapped
+        guard let snapshot = Self.readArchive(url) else { return nil }
+        data = snapshot
         guard parseCentralDirectory() else { return nil }
+    }
+
+    /// Validate and copy the same open file. Keeping owned bytes avoids faults
+    /// if the original file is truncated after the preview starts.
+    private static func readArchive(_ url: URL) -> Data? {
+        guard url.isFileURL else { return nil }
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        }
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_size >= 22, info.st_size <= maxArchiveSize else { return nil }
+        let size = Int(info.st_size)
+        var snapshot = Data(count: size)
+
+        let complete = snapshot.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> Bool in
+            guard let start = bytes.baseAddress else { return false }
+            var offset = 0
+            while offset < size {
+                let count = Darwin.read(fd, start.advanced(by: offset), min(size - offset, 1 << 20))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return false }
+                offset += count
+            }
+            return true
+        }
+        guard complete else { return nil }
+
+        // A short read, an extra byte, or a changed size invalidates the snapshot.
+        var extra: UInt8 = 0
+        var trailing: Int
+        repeat { trailing = Darwin.read(fd, &extra, 1) } while trailing < 0 && errno == EINTR
+        guard trailing == 0, fstat(fd, &info) == 0, info.st_size == size else { return nil }
+        return snapshot
     }
 
     var entryNames: [String] { Array(entries.keys) }
