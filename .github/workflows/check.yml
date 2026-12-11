@@ -16,3 +16,4 @@ jobs:
       - run: ./build.sh
       - run: Tests/check_preview.sh
       - run: Tests/check_install.sh
+      - run: Tests/check_archive_memory.sh

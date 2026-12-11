@@ -34,6 +34,9 @@ jobs:
       - name: Check installer in scratch
         run: Tests/check_install.sh
 
+      - name: Check preview memory usage
+        run: Tests/check_archive_memory.sh
+
       - name: Package and verify
         id: package
         run: |
