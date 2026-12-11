@@ -5,8 +5,47 @@ import CPreviewSupport
 
 /// Read access to an EPUB's files, whether zipped or exploded on disk.
 protocol EPUBContainer {
-    func read(_ name: String, limit: Int) -> Data?
+    func read(_ name: String, limit: Int, budget: inout EPUBReadBudget) -> Data?
     func contains(_ name: String) -> Bool
+}
+
+extension EPUBContainer {
+    func read(_ name: String, limit: Int) -> Data? {
+        var budget = EPUBReadBudget()
+        return read(name, limit: limit, budget: &budget)
+    }
+}
+
+/// Per-preview I/O limits, including unsuccessful lookups. ZIPs charge the
+/// compressed input and inflation work before allocating, and directories
+/// charge file bytes.
+struct EPUBReadBudget {
+    private var readsRemaining: Int
+    private var bytesRemaining: Int
+    private(set) var exhausted = false
+
+    init(reads: Int = 4_096, bytes: Int = 128 << 20) {
+        readsRemaining = reads
+        bytesRemaining = bytes
+    }
+
+    mutating func beginRead() -> Bool {
+        guard !exhausted, readsRemaining > 0 else {
+            exhausted = true
+            return false
+        }
+        readsRemaining -= 1
+        return true
+    }
+
+    mutating func reserveBytes(_ count: Int) -> Bool {
+        guard !exhausted, count <= bytesRemaining else {
+            exhausted = true
+            return false
+        }
+        bytesRemaining -= count
+        return true
+    }
 }
 
 /// Directory-format EPUB (e.g. Apple Books stores them unzipped).
@@ -24,13 +63,14 @@ final class DirectoryContainer: EPUBContainer {
 
     deinit { close(rootFD) }
 
-    func read(_ name: String, limit: Int) -> Data? {
+    func read(_ name: String, limit: Int, budget: inout EPUBReadBudget) -> Data? {
         let limit = min(limit, ZipArchive.maxEntrySize)
-        guard limit >= 0, let fd = openFile(name) else { return nil }
+        guard budget.beginRead(), limit >= 0, let fd = openFile(name) else { return nil }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_size >= 0, info.st_size <= limit else { return nil }
         let size = Int(info.st_size)
+        guard budget.reserveBytes(size + 1) else { return nil }
 
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         // The extra byte detects growth after fstat while keeping the read bounded.
@@ -169,13 +209,19 @@ final class ZipArchive: EPUBContainer {
     private static let maxCentralDirectorySize = 16 << 20
 
     /// Extract an entry's decompressed contents.
-    func read(_ name: String, limit: Int) -> Data? {
-        guard let entry = entries[name], entry.compressedSize <= Self.maxEntrySize,
-              entry.uncompressedSize <= min(limit, Self.maxEntrySize),
+    func read(_ name: String, limit: Int, budget: inout EPUBReadBudget) -> Data? {
+        let limit = min(limit, Self.maxEntrySize)
+        // Allow ordinary deflate overhead while keeping input allocations
+        // proportionate to the caller's resource limit.
+        guard budget.beginRead(), let entry = entries[name],
+              entry.uncompressedSize <= limit,
+              entry.compressedSize <= min(Self.maxEntrySize, entry.uncompressedSize + (64 << 10)),
+              entry.method == 8 || (entry.method == 0 && entry.compressedSize == entry.uncompressedSize),
               file.isUnchanged() else { return nil }
 
         let lho = entry.localHeaderOffset
         guard lho <= centralDirectoryOffset, centralDirectoryOffset - lho >= 30,
+              budget.reserveBytes(30),
               let header = file.read(at: lho, count: 30),
               Self.le32(in: header, at: 0) == 0x04034b50,
               Self.le16(in: header, at: 8) == entry.method,
@@ -185,7 +231,7 @@ final class ZipArchive: EPUBContainer {
         let payloadStart = lho + 30 + nameLen + extraLen
         guard payloadStart <= centralDirectoryOffset,
               entry.compressedSize <= centralDirectoryOffset - payloadStart,
-              entry.method == 8 || (entry.method == 0 && entry.compressedSize == entry.uncompressedSize),
+              budget.reserveBytes(entry.compressedSize + (entry.method == 8 ? entry.uncompressedSize : 0)),
               let payload = file.read(at: payloadStart, count: entry.compressedSize),
               file.isUnchanged() else { return nil }
 

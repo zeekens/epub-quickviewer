@@ -12,8 +12,8 @@ class PreviewProvider: QLPreviewProvider, QLPreviewingController {
 
         do {
             let book = try EPUBBook(url: fileURL)
-            // Tighter text budget than the app: Quick Look should open fast.
-            let rendering = PreviewBuilder.render(book, textBudget: 2_000_000)
+            let rendering = PreviewBuilder.render(book, textBudget: 2_000_000,
+                                                  htmlBudget: PreviewBuilder.quickLookHTMLBytes)
             pageTitle = "\(book.title) — ≈\(rendering.pages) pages"
             html = rendering.html
         } catch {
