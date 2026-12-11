@@ -5,49 +5,121 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  release:
+  build:
     runs-on: macos-15
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      zip-sha256: ${{ steps.package.outputs.zip-sha256 }}
+      notes-sha256: ${{ steps.package.outputs.notes-sha256 }}
+      commit: ${{ steps.package.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Build
         run: ./build.sh
 
-      - name: Package
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-          # --norsrc/--noextattr/--noqtn: no AppleDouble (._*) xattr sidecars
-          ditto -c -k --norsrc --noextattr --noqtn --keepParent \
-            "build/EPUB Quickviewer.app" \
-            "dist/EPUB-Quickviewer-${VERSION}-arm64.zip"
+      - name: Check previews
+        run: Tests/check_preview.sh
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Package and verify
+        id: package
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION_RE=$(printf '%s' "$VERSION" | sed 's/\./\\./g')
-          awk -v ver="$VERSION_RE" '
-            $0 ~ "^## \\[?" ver "\\]?([^0-9.]|$)" { found = 1; next }
-            found && /^## /                       { exit }
-            found                                 { print }
-          ' CHANGELOG.md | sed -e '1{/^$/d;}' > dist/notes.md
-          if [ ! -s dist/notes.md ]; then
-            echo "::error::No CHANGELOG.md section found for version ${VERSION}." \
-                 "Add a '## [${VERSION}]' heading before tagging."
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Release tag must be vMAJOR.MINOR or vMAJOR.MINOR.PATCH."
             exit 1
           fi
-          echo "--- release notes ---"
-          cat dist/notes.md
+          version="${GITHUB_REF_NAME#v}"
+          app="EPUB Quickviewer.app"
+          zip="dist/EPUB-Quickviewer-${version}-arm64.zip"
+          mkdir -p dist
 
-      - name: Create GitHub release
+          # Read notes from the tested checkout, never from another ref.
+          awk -v heading="## [$version]" '
+            $0 == heading || index($0, heading " ") == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > dist/notes.md
+          if ! grep -q '[^[:space:]]' dist/notes.md; then
+            echo "::error::No CHANGELOG.md section found for version ${version}."
+            exit 1
+          fi
+
+          # Omit extended attributes and AppleDouble files from the ZIP.
+          ditto -c -k --norsrc --noextattr --noqtn --keepParent "build/$app" "$zip"
+          unpacked=$(mktemp -d)
+          trap 'rm -rf "$unpacked"' EXIT
+          ditto -x -k "$zip" "$unpacked"
+          codesign --verify --deep --strict "$unpacked/$app"
+          for plist in Contents/Info.plist Contents/PlugIns/EPUBPreview.appex/Contents/Info.plist; do
+            actual=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$unpacked/$app/$plist")
+            if [[ "$actual" != "$version" ]]; then
+              echo "::error::Packaged app or Quick Look version does not match the release tag."
+              exit 1
+            fi
+          done
+
+          {
+            echo "zip-sha256=$(shasum -a 256 "$zip" | cut -d ' ' -f 1)"
+            echo "notes-sha256=$(shasum -a 256 dist/notes.md | cut -d ' ' -f 1)"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        with:
+          name: verified-macos-release-${{ github.run_attempt }}
+          path: |
+            dist/EPUB-Quickviewer-*-arm64.zip
+            dist/notes.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist
+
+      - name: Verify and publish the tested package
         env:
           GH_TOKEN: ${{ github.token }}
+          ZIP_SHA256: ${{ needs.build.outputs.zip-sha256 }}
+          NOTES_SHA256: ${{ needs.build.outputs.notes-sha256 }}
+          TESTED_COMMIT: ${{ needs.build.outputs.commit }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/EPUB-Quickviewer-${VERSION}-arm64.zip" \
-            --title "epub-quickviewer ${VERSION}" \
-            --notes-file dist/notes.md
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          zip="dist/EPUB-Quickviewer-${version}-arm64.zip"
+          printf '%s  %s\n' "$ZIP_SHA256" "$zip" "$NOTES_SHA256" dist/notes.md | shasum -a 256 -c
+
+          # Refuse to publish if the tag no longer points at the tested commit.
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          type=$(jq -er '.object.type' <<< "$tag")
+          sha=$(jq -er '.object.sha' <<< "$tag")
+          while [[ "$type" == tag ]]; do
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha")
+            type=$(jq -er '.object.type' <<< "$tag")
+            sha=$(jq -er '.object.sha' <<< "$tag")
+          done
+          if [[ "$type" != commit || "$sha" != "$TESTED_COMMIT" ]]; then
+            echo "::error::The release tag no longer identifies the tested commit."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "$zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "epub-quickviewer ${version}" --notes-file dist/notes.md
