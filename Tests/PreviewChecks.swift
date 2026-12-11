@@ -31,6 +31,19 @@ struct PreviewChecks {
         precondition(zipHTML.contains(##"href="#ch1">Two"##))
         precondition(zipHTML.contains(#"<a>Unrendered target</a>"#))
 
+        // The same anchor is reachable in the full preview. Leaving the
+        // beginning of the chapter visible but cutting off its end must
+        // make both forward and same-section links jump to the section.
+        precondition(zipHTML.contains(##"href="#ch1-a-bGF0ZS1ub3Rl">Late note in next chapter"##))
+        precondition(zipHTML.contains(##"href="#ch1-a-bGF0ZS1ub3Rl">Late note in this chapter"##))
+        let firstChapterBytes = zipBook.analyze(textBudget: 4_000_000).chapters[0].bodyHTML.utf8.count
+        let partialHTML = PreviewBuilder.render(zipBook, textBudget: firstChapterBytes + 540).html
+        precondition(partialHTML.contains(#"id="ch1">"#))
+        precondition(!partialHTML.contains("Note at the end of chapter two"))
+        precondition(partialHTML.contains(##"href="#ch1">Late note in next chapter"##))
+        precondition(partialHTML.contains(##"href="#ch1">Late note in this chapter"##))
+        precondition(partialHTML.contains(##"href="#ch1-a-Y2Fmw6k">Next chapter note"##))
+
         let directory = DirectoryContainer(root: directoryURL)!
         precondition(directory.read("mimetype", limit: mime.count) == mime)
         precondition(directory.read("mimetype", limit: mime.count - 1) == nil)
