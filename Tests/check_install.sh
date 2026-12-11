@@ -41,4 +41,24 @@ if install_bundle "$src" "$non_app"; then
     exit 1
 fi
 grep -qx 'keep me' "$non_app"
+# A directory with the expected name may still contain unrelated user files.
+mkdir -p "$scratch/Unrelated/$APP_NAME/Contents"
+other="$scratch/Unrelated/$APP_NAME"
+printf 'keep this data\n' > "$other/Contents/notes.txt"
+other_identity=$(stat -f '%d:%i' "$other")
+if install_bundle "$src" "$other"; then
+    echo "Overwrote an unrelated directory" >&2
+    exit 1
+fi
+[ "$(stat -f '%d:%i' "$other")" = "$other_identity" ]
+grep -qx 'keep this data' "$other/Contents/notes.txt"
+
+# Even with the expected bundle identifiers, an unverifiable copy is retained.
+invalid_identity=$(stat -f '%d:%i' "$invalid")
+if install_bundle "$src" "$invalid"; then
+    echo "Overwrote an existing bundle with a broken signature" >&2
+    exit 1
+fi
+[ "$(stat -f '%d:%i' "$invalid")" = "$invalid_identity" ]
+[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$invalid/Contents/Info.plist")" = 9999 ]
 echo "Installer checks passed."

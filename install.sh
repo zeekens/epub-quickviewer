@@ -19,11 +19,17 @@ verify_bundle() {
 }
 
 install_bundle() (
-    local src="$1" dest="$2" stage staged mode=exclusive
+    local src="$1" dest="$2" stage staged mode=exclusive previous_identity= new_identity= preserve_stage=0
     # Stage beside the destination so both names are on the same filesystem.
     # A private directory also keeps incomplete bundles away from LaunchServices.
     stage=$(mktemp -d "$(dirname "$dest")/.epub-quickviewer-install.XXXXXX") || return
-    trap 'rm -rf -- "$stage"' EXIT
+    trap '
+        if [ "$preserve_stage" -eq 0 ]; then
+            rm -rf -- "$stage"
+        else
+            printf "Installation staging retained for recovery: %s\n" "$stage" >&2
+        fi
+    ' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -35,22 +41,61 @@ install_bundle() (
             echo "Refusing to replace non-bundle destination: $dest" >&2
             return 1
         fi
+        previous_identity=$(stat -f '%d:%i' "$dest") || return
+        if ! verify_bundle "$dest"; then
+            echo "Refusing to replace an unverified existing bundle: $dest" >&2
+            return 1
+        fi
         mode=swap
+        # The staging path may contain the old app after exchange. Do not
+        # remove it until its identity and signature have been checked there.
+        preserve_stage=1
     fi
 
-    # Atomic exchange keeps the working bundle in place if replacement fails.
-    # On success, the old bundle is now under the private staging directory.
-    swift - "$staged" "$dest" "$mode" <<'SWIFT'
+    new_identity=$(stat -f '%d:%i' "$staged") || return
+    if ! rename_bundle "$staged" "$dest" "$mode" "$previous_identity"; then
+        if [ "$(stat -f '%d:%i' "$staged" 2>/dev/null)" = "$new_identity" ]; then
+            preserve_stage=0
+        fi
+        return 1
+    fi
+    if [ "$mode" = swap ]; then
+        if [ "$(stat -f '%d:%i' "$staged" 2>/dev/null)" != "$previous_identity" ] ||
+            ! verify_bundle "$staged"; then
+            echo "Destination changed during installation; restoring the previous item." >&2
+            if ! rename_bundle "$staged" "$dest" swap "$new_identity"; then
+                echo "Could not restore automatically. The displaced item has not been deleted." >&2
+                return 1
+            fi
+            preserve_stage=0
+            return 1
+        fi
+        preserve_stage=0
+    fi
+)
+
+rename_bundle() {
+    swift - "$@" <<'SWIFT'
 import Darwin
 
 let arguments = CommandLine.arguments
-let flags = UInt32(arguments[3] == "swap" ? RENAME_SWAP : RENAME_EXCL)
+let swapping = arguments[3] == "swap"
+if swapping {
+    var info = stat()
+    guard lstat(arguments[2], &info) == 0,
+          (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+          "\(info.st_dev):\(info.st_ino)" == arguments[4] else {
+        fputs("Installation destination changed; refusing to replace it.\n", stderr)
+        exit(1)
+    }
+}
+let flags = UInt32(swapping ? RENAME_SWAP : RENAME_EXCL)
 if renamex_np(arguments[1], arguments[2], flags) != 0 {
     perror("Could not install EPUB Quickviewer")
     exit(1)
 }
 SWIFT
-)
+}
 
 main() {
     local src="build/$APP_NAME" dest_dir=/Applications dest
