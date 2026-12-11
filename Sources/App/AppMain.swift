@@ -1,6 +1,9 @@
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
+#if QUICKVIEWER_SPARKLE
+import Sparkle
+#endif
 
 /// Minimal host app: a window with a WKWebView rendering the same HTML the
 /// Quick Look extension produces. Exists mainly so the appex registers with
@@ -11,6 +14,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var webView: WKWebView!
     private var emptyLabel: NSTextField!
     private var pendingURL: URL?
+    #if QUICKVIEWER_SPARKLE
+    private lazy var updateController = SPUStandardUpdaterController(
+        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    #endif
 
     static func main() {
         let app = NSApplication.shared
@@ -86,6 +93,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About EPUB Quickviewer",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        #if QUICKVIEWER_SPARKLE
+        let updateItem = appMenu.addItem(withTitle: "Check for Updates…",
+            action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+        updateItem.target = updateController
+        #endif
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit EPUB Quickviewer",
                         action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")

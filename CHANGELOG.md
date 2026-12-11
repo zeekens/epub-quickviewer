@@ -4,6 +4,12 @@ All notable changes to epub-quickviewer are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com); versions
 correspond to git tags (`v0.2` ↔ `[0.2]`).
 
+## [0.8]
+
+### Added
+- In updater-enabled releases, check, download, verify, install and relaunch
+  from the app menu. The Quick Look extension updates with the app.
+
 ## [0.7] - 2026-12-11
 
 ### Fixed

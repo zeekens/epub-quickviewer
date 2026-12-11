@@ -25,6 +25,18 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      # This job still builds the legacy ad-hoc artifacts. A notarized
+      # updater publishing workflow must be configured before this guard can
+      # be replaced; do not silently ship 0.8+ without its updater.
+      - name: Require the signed updater release workflow for 0.8+
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]]; then
+            if (( 10#${BASH_REMATCH[1]} > 0 || 10#${BASH_REMATCH[2]} >= 8 )); then
+              echo "::error::This legacy workflow cannot publish 0.8+. Configure the signed and notarized updater release described in docs/updater.md."
+              exit 1
+            fi
+          fi
+
       - name: Build
         run: ./build.sh
 
