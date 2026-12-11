@@ -162,7 +162,7 @@ final class EPUBBook {
                     ?? XHTMLBody.documentTitle(in: xhtml)
                 let available = textBudget - kept
                 let bytes = body.utf8.count
-                let preview = bytes <= available ? body : String(decoding: body.utf8.prefix(available), as: UTF8.self)
+                let preview = bytes <= available ? body : PreviewSourcePrefix.truncate(body, to: available)
                 chapters.append(Chapter(zipPath: path, title: title,
                                         bodyHTML: preview, textLength: stats.chars))
                 kept += min(bytes, available)
@@ -447,7 +447,8 @@ enum NCXParser {
 
 enum XHTMLBody {
     /// Inner HTML of the <body> element (or the whole string if none),
-    /// with <script> blocks and inline event handlers removed.
+    /// with script and style blocks removed. Preview rendering separately
+    /// sanitizes the retained markup.
     static func extract(from xhtml: String) -> String {
         var content = xhtml
         if let open = range(of: "<body", in: content, from: content.startIndex),
@@ -539,16 +540,149 @@ enum XHTMLBody {
         haystack.range(of: needle, options: .caseInsensitive, range: start ..< haystack.endIndex)
     }
 
+    /// Scan immutable UTF-8 bytes and copy each retained span once. Repeated
+    /// searches from the beginning and in-place deletions turn many small
+    /// blocks into quadratic work.
     private static func stripBlocks(named tag: String, from html: String) -> String {
-        var result = html
-        while let open = range(of: "<\(tag)", in: result, from: result.startIndex) {
-            if let close = result.range(of: "</\(tag)>", options: .caseInsensitive,
-                                        range: open.upperBound ..< result.endIndex) {
-                result.removeSubrange(open.lowerBound ..< close.upperBound)
-            } else {
-                result.removeSubrange(open.lowerBound ..< result.endIndex)
+        let bytes = html.utf8
+        let opening = Array("<\(tag)".utf8)
+        let closing = Array("</\(tag)>".utf8)
+        var output: [UInt8] = []
+        var cursor = bytes.startIndex
+        var keptFrom = cursor
+
+        // The markers are ASCII. Fold only ASCII uppercase so other UTF-8
+        // bytes are copied verbatim and cannot become markup.
+        func match(_ marker: [UInt8], at index: String.Index) -> String.Index? {
+            var next = index
+            for expected in marker {
+                guard next != bytes.endIndex else { return nil }
+                let actual = bytes[next]
+                let folded = (0x41 ... 0x5A).contains(actual) ? actual + 0x20 : actual
+                guard folded == expected else { return nil }
+                bytes.formIndex(after: &next)
+            }
+            return next
+        }
+
+        while cursor != bytes.endIndex {
+            guard bytes[cursor] == 0x3C, let afterOpening = match(opening, at: cursor) else {
+                bytes.formIndex(after: &cursor)
+                continue
+            }
+            output.append(contentsOf: bytes[keptFrom ..< cursor])
+            cursor = afterOpening
+            // Preserve the behavior of discarding the remainder after an
+            // unterminated block; do not treat its contents as visible text.
+            while cursor != bytes.endIndex {
+                if bytes[cursor] == 0x3C, let afterClosing = match(closing, at: cursor) {
+                    cursor = afterClosing
+                    break
+                }
+                bytes.formIndex(after: &cursor)
+            }
+            keptFrom = cursor
+        }
+        guard keptFrom != bytes.startIndex else { return html }
+        output.append(contentsOf: bytes[keptFrom ..< bytes.endIndex])
+        return String(decoding: output, as: UTF8.self)
+    }
+}
+
+// MARK: - Preview source budget
+
+/// Bounds the parser's input without passing libxml a partial Character,
+/// markup token, or character reference. The sanitizer closes open elements
+/// when it serializes the retained nodes.
+enum PreviewSourcePrefix {
+    static func truncate(_ html: String, to byteLimit: Int) -> String {
+        guard byteLimit > 0 else { return "" }
+        guard byteLimit < Int.max else { return html }
+
+        // Include one byte of lookahead to recognize a split UTF-8 scalar.
+        let bytes = Array(html.utf8.prefix(byteLimit + 1))
+        guard bytes.count > byteLimit else { return html }
+        var stop = byteLimit
+        while stop > 0 && bytes[stop] & 0xC0 == 0x80 { stop -= 1 }
+        let sourceEnd = html.utf8.index(html.utf8.startIndex, offsetBy: stop)
+        if sourceEnd.samePosition(in: html) == nil {
+            // A scalar boundary can still split an accent or joined emoji.
+            // In that case the prefix's last Character is incomplete.
+            let prefix = String(decoding: bytes[..<stop], as: UTF8.self)
+            stop = prefix.dropLast().utf8.count
+        }
+
+        var cursor = 0
+        while cursor < stop {
+            let beginning = cursor
+            switch bytes[cursor] {
+            case UInt8(ascii: "<"):
+                guard let end = markupEnd(in: bytes, at: cursor, before: stop) else {
+                    return String(decoding: bytes[..<beginning], as: UTF8.self)
+                }
+                cursor = end
+            case UInt8(ascii: "&"):
+                cursor += 1
+                while cursor < stop && isReferenceByte(bytes[cursor]) { cursor += 1 }
+                if cursor == stop {
+                    // The spelling of a reference may change when it is cut
+                    // short. Don't let a partial reference reach the parser.
+                    return String(decoding: bytes[..<beginning], as: UTF8.self)
+                }
+                if bytes[cursor] == UInt8(ascii: ";") { cursor += 1 }
+            default:
+                cursor += 1
             }
         }
-        return result
+        return String(decoding: bytes[..<stop], as: UTF8.self)
+    }
+
+    private static let specials = [
+        ("<!--".utf8, "-->".utf8),
+        ("<![CDATA[".utf8, "]]>".utf8),
+        ("<?".utf8, "?>".utf8),
+    ]
+
+    private static func markupEnd(in bytes: [UInt8], at start: Int, before stop: Int) -> Int? {
+        let markup = bytes[start..<stop]
+        for (opening, closing) in specials where markup.starts(with: opening) {
+            var end = start + opening.count
+            while end + closing.count <= stop {
+                if bytes[end..<stop].starts(with: closing) { return end + closing.count }
+                end += 1
+            }
+            return nil
+        }
+
+        // An angle bracket inside a quoted attribute is not a tag boundary.
+        // A declaration can also contain a bracketed internal subset.
+        let declaration = markup.starts(with: "<!".utf8)
+        var quote: UInt8?
+        var brackets = 0
+        for index in (start + 1)..<stop {
+            let byte = bytes[index]
+            if let activeQuote = quote {
+                if byte == activeQuote { quote = nil }
+            } else {
+                switch byte {
+                case UInt8(ascii: "'"), UInt8(ascii: "\""): quote = byte
+                case UInt8(ascii: "[") where declaration: brackets += 1
+                case UInt8(ascii: "]") where brackets > 0: brackets -= 1
+                case UInt8(ascii: ">") where brackets == 0: return index + 1
+                default: break
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isReferenceByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "#"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+             UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"):
+            return true
+        default:
+            return false
+        }
     }
 }

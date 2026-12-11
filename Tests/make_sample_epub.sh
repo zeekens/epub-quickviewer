@@ -61,7 +61,7 @@ para() {
 }
 
 make_chapter() {
-  local n="$1" title="$2" extra="$3"
+  local n="$1" title="$2" extra="$3" tail="${4:-}"
   {
     echo '<?xml version="1.0" encoding="UTF-8"?>'
     echo '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
@@ -73,12 +73,22 @@ make_chapter() {
     echo "$extra"
     for i in $(seq 1 30); do para; done
     echo '<p>Cross link to <a href="chapter2.xhtml">chapter two</a> and an <a href="https://example.org">external site</a>.</p>'
+    echo "$tail"
     echo "</body></html>"
   } > "$WORK/OEBPS/chapter$n.xhtml"
 }
 
-make_chapter 1 "A Beginning" '<p><img src="images/figure.png" alt="figure"/></p>'
-make_chapter 2 "The Middle Part" ''
+make_chapter 1 "A Beginning" '<p><img src="images/figure.png" alt="figure"/></p>
+<p id="note">First note</p><p id="note">Duplicate note</p>
+<p id="ch1">Book-authored ID</p>
+<p><a href="#ch1">Book-authored target</a>
+<a href="chapter2.xhtml#caf%C3%A9">Next chapter note</a>
+<a href="chapter2.xhtml#late-note">Late note in next chapter</a>
+<a href="nav.xhtml#missing">Unrendered target</a></p>'
+make_chapter 2 "The Middle Part" '<p id="note">Second note</p><p id="café">Encoded note</p>
+<p><a href="#note">Second chapter note</a>
+<a href="chapter1.xhtml#note">Previous chapter note</a>
+<a href="#late-note">Late note in this chapter</a></p>' '<p id="late-note">Note at the end of chapter two</p>'
 make_chapter 3 "An End" '<p><img src="../OEBPS/images/figure.png" alt="relative"/></p>'
 
 # Tiny valid PNGs (1x1 blue for cover, 1x1 green for figure)

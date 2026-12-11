@@ -4,6 +4,17 @@ All notable changes to epub-quickviewer are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com); versions
 correspond to git tags (`v0.2` ↔ `[0.2]`).
 
+## [0.7] - 2026-12-11
+
+### Fixed
+- Keep footnotes and chapter links tied to the correct targets, even in shortened previews.
+- Preserve complete Unicode characters and markup at the preview cutoff.
+- Process large chapters and read ZIP resources without loading the entire archive into memory.
+- Verify staged app bundles and preserve unrelated files and folders during installation.
+
+### Changed
+- Run macOS preview and installer checks before packaging and publishing a release.
+
 ## [0.6] - 2026-12-11
 
 ### Security

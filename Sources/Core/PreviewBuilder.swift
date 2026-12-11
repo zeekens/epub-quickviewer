@@ -56,11 +56,38 @@ enum PreviewBuilder {
             body += "</ol></nav>"
         }
 
-        // Chapters ---------------------------------------------------------
+        // A spine path can appear more than once. Cross-document links use
+        // its first preview occurrence; fragment-only links use this section.
+        var chapterIndices: [String: Int] = [:]
+        for (index, chapter) in chapters.enumerated() where chapterIndices[chapter.zipPath] == nil {
+            chapterIndices[chapter.zipPath] = index
+        }
+
+        // Render once to learn which IDs survived all preview limits. Delay
+        // internal hrefs until forward and backward targets are both known.
+        var renderedChapters: [RenderedChapter] = []
+        renderedChapters.reserveCapacity(chapters.count)
         for (index, chapter) in chapters.enumerated() {
-            let content = renderChapter(chapter.bodyHTML, path: chapter.zipPath,
-                                        book: book, imageBudget: &imageBudget)
-            body += "<section class=\"chapter\" id=\"ch\(index)\">\(content)</section>"
+            renderedChapters.append(renderChapter(chapter.bodyHTML, path: chapter.zipPath,
+                                                  index: index, chapterIndices: chapterIndices,
+                                                  book: book, imageBudget: &imageBudget))
+        }
+        for index in renderedChapters.indices {
+            let chapter = renderedChapters[index]
+            // Keep the emitted IDs, but release already assembled HTML.
+            renderedChapters[index].jumps = []
+            renderedChapters[index].tail = ""
+            body += "<section class=\"chapter\" id=\"ch\(index)\">"
+            for jump in chapter.jumps {
+                body += jump.prefix
+                if let anchor = jump.anchor, renderedChapters[jump.chapter].anchors.contains(anchor) {
+                    body += " href=\"#\(anchor)\""
+                } else {
+                    body += " href=\"#ch\(jump.chapter)\""
+                }
+            }
+            body += chapter.tail
+            body += "</section>"
         }
 
         if truncated {
@@ -98,29 +125,52 @@ enum PreviewBuilder {
     ]
     private static let imageTypes: Set<String> = ["image/gif", "image/jpeg", "image/png", "image/webp"]
 
-    private static func renderChapter(_ html: String, path: String, book: EPUBBook,
-                                      imageBudget: inout Int) -> String {
-        guard !html.isEmpty else { return "" }
+    private enum ChapterLink {
+        case external(String)
+        case jump(chapter: Int, anchor: String?)
+    }
+
+    private struct RenderedChapter {
+        struct Jump {
+            let prefix: String
+            let chapter: Int
+            let anchor: String?
+        }
+
+        // Each prefix contains the HTML that precedes a deferred href.
+        var jumps: [Jump] = []
+        var tail = ""
+        var anchors: Set<String> = []
+    }
+
+    private static func renderChapter(_ html: String, path: String, index: Int,
+                                      chapterIndices: [String: Int], book: EPUBBook,
+                                      imageBudget: inout Int) -> RenderedChapter {
+        guard !html.isEmpty else { return RenderedChapter() }
         let options = HTML_PARSE_NONET.rawValue | HTML_PARSE_NOERROR.rawValue
             | HTML_PARSE_NOWARNING.rawValue
         let document = html.utf8CString.withUnsafeBufferPointer { input in
             htmlReadMemory(input.baseAddress, Int32(input.count - 1), nil, "UTF-8", Int32(options))
         }
-        guard let document else { return escape(html) }
+        guard let document else { return RenderedChapter(tail: escape(html)) }
         defer { xmlFreeDoc(document) }
 
         let directory = path.lastIndex(of: "/").map { String(path[...$0]) } ?? ""
-        var output = ""
+        var output = RenderedChapter()
         var nodesRemaining = 100_000
         appendNodes(xmlDocGetRootElement(document), to: &output, depth: 0,
-                    nodesRemaining: &nodesRemaining) { source in
+                    nodesRemaining: &nodesRemaining, chapterIndex: index, link: { href in
+            chapterLink(href, directory: directory, index: index,
+                        chapterIndices: chapterIndices, book: book)
+        }, image: { source in
             chapterImage(source, directory: directory, book: book, budget: &imageBudget)
-        }
+        })
         return output
     }
 
-    private static func appendNodes(_ first: xmlNodePtr?, to output: inout String, depth: Int,
-                                    nodesRemaining: inout Int, image: (String) -> String?) {
+    private static func appendNodes(_ first: xmlNodePtr?, to output: inout RenderedChapter, depth: Int,
+                                    nodesRemaining: inout Int, chapterIndex: Int,
+                                    link: (String) -> ChapterLink?, image: (String) -> String?) {
         guard depth < 128 else { return }
         var next = first
         while let node = next, nodesRemaining > 0 {
@@ -129,39 +179,57 @@ enum PreviewBuilder {
 
             switch node.pointee.type {
             case XML_TEXT_NODE, XML_CDATA_SECTION_NODE:
-                if let content = node.pointee.content { output += escape(String(cString: content)) }
+                if let content = node.pointee.content { output.tail += escape(String(cString: content)) }
             case XML_ELEMENT_NODE:
                 guard let name = node.pointee.name else { continue }
                 let tag = String(cString: name)
                 guard !omittedSubtrees.contains(tag) else { continue }
+
+                let authoredAnchor = attribute("id", of: node)
+                    ?? (tag == "a" ? attribute("name", of: node) : nil)
+                let anchor = authoredAnchor.flatMap { value -> String? in
+                    guard !value.isEmpty else { return nil }
+                    let identifier = anchorID(value, chapter: chapterIndex)
+                    return output.anchors.insert(identifier).inserted ? identifier : nil
+                }
+                let allowed = textElements.contains(tag)
+                if !allowed, let anchor {
+                    // Preserve a target on an image or a flattened element
+                    // without restoring the original element or its attributes.
+                    output.tail += "<span id=\"\(anchor)\"></span>"
+                }
 
                 if tag == "img" || tag == "image" || tag == "svg:image" {
                     let source = attribute("src", of: node) ?? attribute("href", of: node)
                         ?? attribute("xlink:href", of: node)
                     let alt = attribute("alt", of: node) ?? ""
                     if let source, let uri = image(source) {
-                        output += "<img src=\"\(uri)\" alt=\"\(escape(alt))\">"
+                        output.tail += "<img src=\"\(uri)\" alt=\"\(escape(alt))\">"
                     } else {
-                        output += escape(alt)
+                        output.tail += escape(alt)
                     }
                     continue
                 }
 
-                let allowed = textElements.contains(tag)
                 if allowed {
-                    output += "<\(tag)"
-                    if let id = attribute("id", of: node) {
-                        output += " id=\"\(escape(id))\""
+                    output.tail += "<\(tag)"
+                    if let anchor { output.tail += " id=\"\(anchor)\"" }
+                    if tag == "a", let href = attribute("href", of: node), let target = link(href) {
+                        switch target {
+                        case .external(let href):
+                            output.tail += " href=\"\(escape(href))\""
+                        case .jump(let chapter, let anchor):
+                            output.jumps.append(.init(prefix: output.tail, chapter: chapter, anchor: anchor))
+                            output.tail = ""
+                        }
                     }
-                    if tag == "a", let href = attribute("href", of: node), allowedLink(href) {
-                        output += " href=\"\(escape(href))\""
-                    }
-                    output += ">"
+                    output.tail += ">"
                 }
                 if voidElements.contains(tag) { continue }
                 appendNodes(node.pointee.children, to: &output, depth: depth + 1,
-                            nodesRemaining: &nodesRemaining, image: image)
-                if allowed { output += "</\(tag)>" }
+                            nodesRemaining: &nodesRemaining, chapterIndex: chapterIndex,
+                            link: link, image: image)
+                if allowed { output.tail += "</\(tag)>" }
             default:
                 continue
             }
@@ -174,15 +242,39 @@ enum PreviewBuilder {
         return String(cString: value)
     }
 
-    private static func allowedLink(_ href: String) -> Bool {
-        guard !href.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
-        if href.hasPrefix("#") { return true }
-        guard let url = URLComponents(string: href) else { return false }
+    /// Encode, rather than slugify, so distinct authored IDs stay distinct.
+    /// The prefix cannot collide with the generated table of contents IDs.
+    private static func anchorID(_ value: String, chapter: Int) -> String {
+        let encoded = Data(value.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "ch\(chapter)-a-\(encoded)"
+    }
+
+    private static func chapterLink(_ href: String, directory: String, index: Int,
+                                    chapterIndices: [String: Int], book: EPUBBook) -> ChapterLink? {
+        guard !href.isEmpty,
+              !href.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let url = URLComponents(string: href) else { return nil }
         switch url.scheme?.lowercased() {
-        case "http", "https": return url.host?.isEmpty == false
-        case "mailto": return !url.path.isEmpty
-        default: return false
+        case "http", "https": return url.host?.isEmpty == false ? .external(href) : nil
+        case "mailto": return url.path.isEmpty ? nil : .external(href)
+        case nil: break
+        default: return nil
         }
+
+        guard url.host == nil, url.percentEncodedQuery == nil else { return nil }
+        let targetChapter: Int
+        if url.percentEncodedPath.isEmpty {
+            targetChapter = index
+        } else {
+            guard let path = book.resolve(href: url.percentEncodedPath, relativeTo: directory),
+                  let destination = chapterIndices[path] else { return nil }
+            targetChapter = destination
+        }
+        let anchor = url.fragment.flatMap { $0.isEmpty ? nil : anchorID($0, chapter: targetChapter) }
+        return .jump(chapter: targetChapter, anchor: anchor)
     }
 
     private static func chapterImage(_ source: String, directory: String, book: EPUBBook,

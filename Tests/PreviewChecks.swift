@@ -3,6 +3,7 @@ import Foundation
 @main
 struct PreviewChecks {
     static func main() throws {
+        checkChapterPreprocessing()
         let zipURL = URL(fileURLWithPath: CommandLine.arguments[1])
         let directoryURL = URL(fileURLWithPath: CommandLine.arguments[2])
         let archive = ZipArchive(url: zipURL)!
@@ -14,6 +15,34 @@ struct PreviewChecks {
         let zipHTML = PreviewBuilder.render(zipBook).html
         precondition(zipHTML.contains("<h1>A Beginning</h1>"))
         precondition(zipHTML.contains("src=\"data:image/png;base64,"))
+
+        // The merged preview has two chapters with the same authored IDs.
+        // Generated targets are unique, and both local and relative links
+        // point to the chapter that actually owns the corresponding note.
+        precondition(zipHTML.contains(#"id="ch0-a-bm90ZQ">First note"#))
+        precondition(zipHTML.contains(#"id="ch1-a-bm90ZQ">Second note"#))
+        precondition(zipHTML.contains(#"<p>Duplicate note</p>"#))
+        precondition(zipHTML.contains(##"href="#ch1-a-bm90ZQ">Second chapter note"##))
+        precondition(zipHTML.contains(##"href="#ch0-a-bm90ZQ">Previous chapter note"##))
+        precondition(zipHTML.contains(##"href="#ch1-a-Y2Fmw6k">Next chapter note"##))
+        precondition(zipHTML.contains(#"id="ch1-a-Y2Fmw6k">Encoded note"#))
+        precondition(zipHTML.contains(##"href="#ch0-a-Y2gx">Book-authored target"##))
+        precondition(zipHTML.contains(#"id="ch0-a-Y2gx">Book-authored ID"#))
+        precondition(zipHTML.contains(##"href="#ch1">Two"##))
+        precondition(zipHTML.contains(#"<a>Unrendered target</a>"#))
+
+        // The same anchor is reachable in the full preview. Leaving the
+        // beginning of the chapter visible but cutting off its end must
+        // make both forward and same-section links jump to the section.
+        precondition(zipHTML.contains(##"href="#ch1-a-bGF0ZS1ub3Rl">Late note in next chapter"##))
+        precondition(zipHTML.contains(##"href="#ch1-a-bGF0ZS1ub3Rl">Late note in this chapter"##))
+        let firstChapterBytes = zipBook.analyze(textBudget: 4_000_000).chapters[0].bodyHTML.utf8.count
+        let partialHTML = PreviewBuilder.render(zipBook, textBudget: firstChapterBytes + 540).html
+        precondition(partialHTML.contains(#"id="ch1">"#))
+        precondition(!partialHTML.contains("Note at the end of chapter two"))
+        precondition(partialHTML.contains(##"href="#ch1">Late note in next chapter"##))
+        precondition(partialHTML.contains(##"href="#ch1">Late note in this chapter"##))
+        precondition(partialHTML.contains(##"href="#ch1-a-Y2Fmw6k">Next chapter note"##))
 
         let directory = DirectoryContainer(root: directoryURL)!
         precondition(directory.read("mimetype", limit: mime.count) == mime)
@@ -39,5 +68,53 @@ struct PreviewChecks {
         let bounded = book.analyze(textBudget: 128)
         precondition(bounded.truncated)
         precondition(bounded.chapters.reduce(0) { $0 + $1.bodyHTML.utf8.count } <= 128)
+
+        // The truncated chapter still goes through the normal sanitizer, which
+        // closes retained elements and leaves the notice outside the section.
+        let boundedHTML = PreviewBuilder.render(book, textBudget: 128).html
+        precondition(boundedHTML.contains("</section><p class=\"notice\">Preview truncated"))
+        checkPreviewSourceBoundaries()
     }
+    private static func checkChapterPreprocessing() {
+        let text = "<p>Café e\u{301} 📖</p>"
+        let segment = text + "<ScRiPt type='text/plain'>Notes</sCrIpT><STYLE>p { margin: 0 }</style>"
+        precondition(XHTMLBody.extract(from: "<HTML><BODY>" + segment + "</BODY></HTML>") == text)
+        precondition(XHTMLBody.extract(from: text + "<style>unfinished") == text)
+        precondition(XHTMLBody.extract(from: text) == text)
+
+        // Exercise both passes over many short blocks without a wall-time
+        // assertion that would depend on the CI runner.
+        let repetitions = 16_384
+        let chapter = String(repeating: segment, count: repetitions)
+        precondition(XHTMLBody.extract(from: chapter) == String(repeating: text, count: repetitions))
+    }
+
+    private static func checkPreviewSourceBoundaries() {
+        let sample = "<p>café 🐉 &amp; tea</p>"
+        let beforeAccent = "<p>caf".utf8.count
+        precondition(PreviewSourcePrefix.truncate(sample, to: beforeAccent + 1) == "<p>caf")
+        let beforeDragon = "<p>café ".utf8.count
+        for offset in 1...3 {
+            precondition(PreviewSourcePrefix.truncate(sample, to: beforeDragon + offset) == "<p>café ")
+        }
+        let beforeReference = "<p>café 🐉 ".utf8.count
+        precondition(PreviewSourcePrefix.truncate(sample, to: beforeReference + 4) == "<p>café 🐉 ")
+        precondition(PreviewSourcePrefix.truncate(sample, to: beforeReference + 5) == "<p>café 🐉 &amp;")
+
+        let decomposed = "<p>Ae\u{301} and 👩‍💻</p>"
+        precondition(PreviewSourcePrefix.truncate(decomposed, to: "<p>Ae".utf8.count) == "<p>A")
+        precondition(PreviewSourcePrefix.truncate(decomposed, to: "<p>Ae\u{301} and 👩".utf8.count) == "<p>Ae\u{301} and ")
+
+        let text = "<p>Hello"
+        for token in ["<span title=\"a > b\">", "<!-- a > b -->", "<![CDATA[a > b]]>", "<?example a > b?>"] {
+            let html = text + token + "rest</p>"
+            let boundary = text.utf8.count + token.utf8.count
+            precondition(PreviewSourcePrefix.truncate(html, to: boundary - 1) == text)
+            precondition(PreviewSourcePrefix.truncate(html, to: boundary) == text + token)
+        }
+        precondition(PreviewSourcePrefix.truncate(sample, to: sample.utf8.count - 1) == "<p>café 🐉 &amp; tea")
+        precondition(PreviewSourcePrefix.truncate(sample, to: sample.utf8.count) == sample)
+        precondition(PreviewSourcePrefix.truncate(sample, to: 0).isEmpty)
+    }
+
 }
