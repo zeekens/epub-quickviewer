@@ -4,6 +4,15 @@ All notable changes to epub-quickviewer are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com); versions
 correspond to git tags (`v0.2` ↔ `[0.2]`).
 
+## [0.8.1] - 2026-12-11
+
+### Fixed
+- Keep previews responsive with bounded reads, and prioritize the cover and illustrations.
+- Skip deeply nested sections without losing later chapters, count shown chapters accurately,
+  and preserve whole characters when shortening previews.
+
+The private macOS package is a manual install without the in-app updater.
+
 ## [0.8]
 
 ### Added
