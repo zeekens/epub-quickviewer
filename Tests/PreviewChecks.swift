@@ -3,6 +3,7 @@ import Foundation
 @main
 struct PreviewChecks {
     static func main() throws {
+        checkChapterPreprocessing()
         let zipURL = URL(fileURLWithPath: CommandLine.arguments[1])
         let directoryURL = URL(fileURLWithPath: CommandLine.arguments[2])
         let archive = ZipArchive(url: zipURL)!
@@ -55,4 +56,18 @@ struct PreviewChecks {
         precondition(bounded.truncated)
         precondition(bounded.chapters.reduce(0) { $0 + $1.bodyHTML.utf8.count } <= 128)
     }
+    private static func checkChapterPreprocessing() {
+        let text = "<p>Café e\u{301} 📖</p>"
+        let segment = text + "<ScRiPt type='text/plain'>Notes</sCrIpT><STYLE>p { margin: 0 }</style>"
+        precondition(XHTMLBody.extract(from: "<HTML><BODY>" + segment + "</BODY></HTML>") == text)
+        precondition(XHTMLBody.extract(from: text + "<style>unfinished") == text)
+        precondition(XHTMLBody.extract(from: text) == text)
+
+        // Exercise both passes over many short blocks without a wall-time
+        // assertion that would depend on the CI runner.
+        let repetitions = 16_384
+        let chapter = String(repeating: segment, count: repetitions)
+        precondition(XHTMLBody.extract(from: chapter) == String(repeating: text, count: repetitions))
+    }
+
 }

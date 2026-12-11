@@ -447,7 +447,8 @@ enum NCXParser {
 
 enum XHTMLBody {
     /// Inner HTML of the <body> element (or the whole string if none),
-    /// with <script> blocks and inline event handlers removed.
+    /// with script and style blocks removed. Preview rendering separately
+    /// sanitizes the retained markup.
     static func extract(from xhtml: String) -> String {
         var content = xhtml
         if let open = range(of: "<body", in: content, from: content.startIndex),
@@ -539,16 +540,51 @@ enum XHTMLBody {
         haystack.range(of: needle, options: .caseInsensitive, range: start ..< haystack.endIndex)
     }
 
+    /// Scan immutable UTF-8 bytes and copy each retained span once. Repeated
+    /// searches from the beginning and in-place deletions turn many small
+    /// blocks into quadratic work.
     private static func stripBlocks(named tag: String, from html: String) -> String {
-        var result = html
-        while let open = range(of: "<\(tag)", in: result, from: result.startIndex) {
-            if let close = result.range(of: "</\(tag)>", options: .caseInsensitive,
-                                        range: open.upperBound ..< result.endIndex) {
-                result.removeSubrange(open.lowerBound ..< close.upperBound)
-            } else {
-                result.removeSubrange(open.lowerBound ..< result.endIndex)
+        let bytes = html.utf8
+        let opening = Array("<\(tag)".utf8)
+        let closing = Array("</\(tag)>".utf8)
+        var output: [UInt8] = []
+        var cursor = bytes.startIndex
+        var keptFrom = cursor
+
+        // The markers are ASCII. Fold only ASCII uppercase so other UTF-8
+        // bytes are copied verbatim and cannot become markup.
+        func match(_ marker: [UInt8], at index: String.Index) -> String.Index? {
+            var next = index
+            for expected in marker {
+                guard next != bytes.endIndex else { return nil }
+                let actual = bytes[next]
+                let folded = (0x41 ... 0x5A).contains(actual) ? actual + 0x20 : actual
+                guard folded == expected else { return nil }
+                bytes.formIndex(after: &next)
             }
+            return next
         }
-        return result
+
+        while cursor != bytes.endIndex {
+            guard bytes[cursor] == 0x3C, let afterOpening = match(opening, at: cursor) else {
+                bytes.formIndex(after: &cursor)
+                continue
+            }
+            output.append(contentsOf: bytes[keptFrom ..< cursor])
+            cursor = afterOpening
+            // Preserve the behavior of discarding the remainder after an
+            // unterminated block; do not treat its contents as visible text.
+            while cursor != bytes.endIndex {
+                if bytes[cursor] == 0x3C, let afterClosing = match(closing, at: cursor) {
+                    cursor = afterClosing
+                    break
+                }
+                bytes.formIndex(after: &cursor)
+            }
+            keptFrom = cursor
+        }
+        guard keptFrom != bytes.startIndex else { return html }
+        output.append(contentsOf: bytes[keptFrom ..< bytes.endIndex])
+        return String(decoding: output, as: UTF8.self)
     }
 }
