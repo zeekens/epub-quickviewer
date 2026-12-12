@@ -125,6 +125,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: dist
+          merge-multiple: true
 
       - name: Verify and publish the tested package
         env:
