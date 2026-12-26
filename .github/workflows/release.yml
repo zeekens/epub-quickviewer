@@ -114,6 +114,7 @@ jobs:
             dist/EPUB-Quickviewer-*-arm64.zip
             dist/notes.md
           if-no-files-found: error
+          retention-days: 3
 
   publish:
     needs: build
